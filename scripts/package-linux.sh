@@ -18,6 +18,9 @@ mkdir -p "$KATALOG"
 cp target/release/notatnik target/release/notatnik-gui "$KATALOG/"
 cp packaging/linux/notatnik.desktop packaging/linux/install.sh "$KATALOG/"
 cp assets/notatnik.png README.md "$KATALOG/"
+if [[ -f LICENSE ]]; then
+    cp LICENSE "$KATALOG/"
+fi
 
 tar -C dist -czf "dist/$NAZWA.tar.gz" "$NAZWA"
 echo "Gotowe: dist/$NAZWA.tar.gz"

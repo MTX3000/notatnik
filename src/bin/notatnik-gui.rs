@@ -2,32 +2,22 @@
 
 use iced::theme::Palette;
 use iced::widget::{
-    Column, button, center, column, container, mouse_area, opaque, pick_list, row, rule,
-    scrollable, slider, space, stack, text, text_editor, text_input,
+    Column, Id, button, center, column, container, markdown, mouse_area, opaque, operation,
+    pick_list, row, rule, scrollable, slider, space, stack, text, text_editor, text_input, toggler,
 };
 use iced::{
-    Background, Border, Center, Color, Element, Font, Length, Shadow, Size, Subscription, Theme,
-    Vector, font, keyboard, window,
+    Background, Border, Center, Color, Element, Font, Length, Shadow, Size, Subscription, Task,
+    Theme, Vector, font, keyboard, window,
 };
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::{fs, mem};
+use notatnik::config::{FormatZapisu, MOTYW_WLASNY, Sortowanie, Ustawienia};
+use notatnik::i18n::{Jezyk, Teksty};
+use std::mem;
+use std::time::Duration;
 
-const MOTYW_WLASNY: &str = "Własny (Custom)";
 const POGRUBIONY: Font = Font {
     weight: font::Weight::Semibold,
     ..Font::DEFAULT
 };
-
-fn domyslne_tlo() -> String {
-    "#161822".to_string()
-}
-fn domyslny_tekst() -> String {
-    "#e6e8f0".to_string()
-}
-fn domyslny_akcent() -> String {
-    "#7aa2f7".to_string()
-}
 
 fn parsuj_hex(hex: &str) -> Option<Color> {
     let czysty = hex.trim().trim_start_matches('#');
@@ -73,85 +63,36 @@ fn main() -> iced::Result {
 }
 
 // ---------------------------------------------------------------------------
-// Ustawienia
+// Motywy
 // ---------------------------------------------------------------------------
 
-/// Trwałe ustawienia interfejsu zapisywane w folderze konfiguracji systemu.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Ustawienia {
-    motyw: String,
-    rozmiar_czcionki: u8,
-    #[serde(default = "domyslne_tlo")]
-    tlo_hex: String,
-    #[serde(default = "domyslny_tekst")]
-    tekst_hex: String,
-    #[serde(default = "domyslny_akcent")]
-    akcent_hex: String,
+fn lista_motywow() -> Vec<String> {
+    let mut opcje = vec![MOTYW_WLASNY.to_string()];
+    opcje.extend(Theme::ALL.iter().map(ToString::to_string));
+    opcje
 }
 
-impl Default for Ustawienia {
-    fn default() -> Self {
-        Self {
-            motyw: MOTYW_WLASNY.to_string(),
-            rozmiar_czcionki: 16,
-            tlo_hex: domyslne_tlo(),
-            tekst_hex: domyslny_tekst(),
-            akcent_hex: domyslny_akcent(),
-        }
+fn jako_theme(ustawienia: &Ustawienia) -> Theme {
+    if ustawienia.motyw == MOTYW_WLASNY {
+        return Theme::custom(
+            MOTYW_WLASNY,
+            Palette {
+                background: parsuj_hex(&ustawienia.tlo_hex).unwrap_or(Color::from_rgb8(22, 24, 34)),
+                text: parsuj_hex(&ustawienia.tekst_hex).unwrap_or(Color::from_rgb8(230, 232, 240)),
+                primary: parsuj_hex(&ustawienia.akcent_hex)
+                    .unwrap_or(Color::from_rgb8(122, 162, 247)),
+                success: Color::from_rgb8(115, 218, 202),
+                warning: Color::from_rgb8(224, 175, 104),
+                danger: Color::from_rgb8(247, 118, 142),
+            },
+        );
     }
-}
 
-impl Ustawienia {
-    fn wczytaj() -> Self {
-        // Najpierw właściwa lokalizacja, potem plik ze starszej wersji (obok programu).
-        [
-            notatnik::sciezka_ustawien(),
-            PathBuf::from("ustawienia.json"),
-        ]
+    Theme::ALL
         .iter()
-        .find_map(|sciezka| fs::read_to_string(sciezka).ok())
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default()
-    }
-
-    fn zapisz(&self) {
-        let sciezka = notatnik::sciezka_ustawien();
-        if let Some(katalog) = sciezka.parent() {
-            let _ = fs::create_dir_all(katalog);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(sciezka, json);
-        }
-    }
-
-    fn lista_motywow() -> Vec<String> {
-        let mut opcje = vec![MOTYW_WLASNY.to_string()];
-        opcje.extend(Theme::ALL.iter().map(ToString::to_string));
-        opcje
-    }
-
-    fn jako_theme(&self) -> Theme {
-        if self.motyw == MOTYW_WLASNY {
-            return Theme::custom(
-                MOTYW_WLASNY,
-                Palette {
-                    background: parsuj_hex(&self.tlo_hex).unwrap_or(Color::from_rgb8(22, 24, 34)),
-                    text: parsuj_hex(&self.tekst_hex).unwrap_or(Color::from_rgb8(230, 232, 240)),
-                    primary: parsuj_hex(&self.akcent_hex)
-                        .unwrap_or(Color::from_rgb8(122, 162, 247)),
-                    success: Color::from_rgb8(115, 218, 202),
-                    warning: Color::from_rgb8(224, 175, 104),
-                    danger: Color::from_rgb8(247, 118, 142),
-                },
-            );
-        }
-
-        Theme::ALL
-            .iter()
-            .find(|t| t.to_string() == self.motyw)
-            .cloned()
-            .unwrap_or(Theme::Dark)
-    }
+        .find(|t| t.to_string() == ustawienia.motyw)
+        .cloned()
+        .unwrap_or(Theme::Dark)
 }
 
 // ---------------------------------------------------------------------------
@@ -171,17 +112,23 @@ enum OknoDialogowe {
     PotwierdzUsuniecie,
     NiezapisaneZmiany(Akcja),
     Ustawienia,
+    PotwierdzKonwersje,
 }
 
 struct NotatnikApp {
     notatki: Vec<notatnik::Notatka>,
     szukaj: String,
+    szukaj_id: Id,
     filtr_tag: Option<String>,
     pokaz_liste: bool,
     aktywna: Option<String>,
+    format_aktywnej: Option<FormatZapisu>,
     tytul: String,
     tagi: String,
     data_zapisu: String,
+    przypieta: bool,
+    tryb_podgladu: bool,
+    podglad_markdown: Vec<markdown::Item>,
     tresc: text_editor::Content,
     zmieniona: bool,
     komunikat: String,
@@ -195,12 +142,17 @@ impl Default for NotatnikApp {
         let mut aplikacja = Self {
             notatki: Vec::new(),
             szukaj: String::new(),
+            szukaj_id: Id::unique(),
             filtr_tag: None,
             pokaz_liste: true,
             aktywna: None,
+            format_aktywnej: None,
             tytul: String::new(),
             tagi: String::new(),
             data_zapisu: String::new(),
+            przypieta: false,
+            tryb_podgladu: false,
+            podglad_markdown: Vec::new(),
             tresc: text_editor::Content::new(),
             zmieniona: false,
             komunikat: String::new(),
@@ -217,66 +169,97 @@ enum Message {
     WybierzNotatke(String),
     OdswiezListe,
     PrzelaczListe,
+    FokusujSzukanie,
     ZmienionoSzukanie(String),
     PrzelaczTag(String),
     NowaNotatka,
     ZmienionoTytul(String),
     ZmienionoTagi(String),
     EdycjaTresci(text_editor::Action),
+    PrzelaczPrzypiecie,
+    PrzelaczPodglad,
+    KliknietoLinkMarkdown(markdown::Uri),
     Zapisz,
+    AutoZapisTick,
     OtworzPotwierdzenieUsuniecia,
     PotwierdzUsuniecie,
     OdrzucZmiany,
     ZapiszIKontynuuj,
     OtworzUstawienia,
+    ZmienionoJezyk(Jezyk),
     ZmienionoMotyw(String),
     ZmienionoRozmiarCzcionki(u8),
     ZmienionoTloHex(String),
     ZmienionoTekstHex(String),
     ZmienionoAkcentHex(String),
+    ZmienionoFormatZapisu(FormatZapisu),
+    OtworzPotwierdzenieKonwersji,
+    PotwierdzKonwersje,
+    ZmienionoSortowanie(Sortowanie),
+    PrzelaczAutoZapis(bool),
+    WybierzFolderNotatek,
+    DomyslnyFolderNotatek,
     ResetujUstawienia,
     ZamknijDialog,
 }
 
 impl NotatnikApp {
+    fn teksty(&self) -> &'static Teksty {
+        self.ustawienia.jezyk.teksty()
+    }
+
     fn title(&self) -> String {
+        let t = self.teksty();
         let nazwa = if self.tytul.trim().is_empty() {
-            "Nowa notatka"
+            t.nowa_notatka
         } else {
             self.tytul.trim()
         };
         let kropka = if self.zmieniona { "● " } else { "" };
-        format!("{kropka}{nazwa} — Notatnik")
+        format!("{kropka}{nazwa} — {}", t.tytul_aplikacji)
     }
 
     fn theme(&self) -> Theme {
-        self.ustawienia.jako_theme()
+        jako_theme(&self.ustawienia)
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        keyboard::listen().filter_map(|zdarzenie| match zdarzenie {
+        let klawiatura = keyboard::listen().filter_map(|zdarzenie| match zdarzenie {
             keyboard::Event::KeyPressed { key, modifiers, .. } => skrot_klawiszowy(&key, modifiers),
             _ => None,
-        })
+        });
+
+        if self.ustawienia.auto_zapis {
+            let auto_zapis =
+                iced::time::every(Duration::from_secs(2)).map(|_| Message::AutoZapisTick);
+            Subscription::batch([klawiatura, auto_zapis])
+        } else {
+            klawiatura
+        }
+    }
+
+    fn odswiez_podglad_markdown(&mut self) {
+        let tekst = self.tresc.text();
+        self.podglad_markdown = markdown::parse(&tekst).collect();
     }
 
     fn wyczysc_edytor(&mut self) {
         self.aktywna = None;
+        self.format_aktywnej = None;
         self.tytul.clear();
         self.tagi.clear();
         self.data_zapisu.clear();
+        self.przypieta = false;
+        self.tryb_podgladu = false;
+        self.podglad_markdown.clear();
         self.tresc = text_editor::Content::new();
         self.zmieniona = false;
     }
 
-    /// Wczytuje listę z dysku; najnowsze notatki są na górze.
+    /// Wczytuje listę z dysku i sortuje zgodnie z ustawieniami (przypięte zawsze u góry).
     fn odswiez_notatki(&mut self) {
         self.notatki = notatnik::wczytaj_wszystkie_notatki();
-        self.notatki.sort_by(|a, b| {
-            b.data_zapisu
-                .cmp(&a.data_zapisu)
-                .then_with(|| a.tytul.cmp(&b.tytul))
-        });
+        notatnik::sortuj_notatki(&mut self.notatki, self.ustawienia.sortowanie);
 
         if let Some(tag) = &self.filtr_tag
             && !notatnik::zbierz_tagi(&self.notatki).contains(tag)
@@ -286,18 +269,26 @@ impl NotatnikApp {
     }
 
     fn wczytaj_do_edytora(&mut self, nazwa: String) {
+        let t = self.teksty();
         match notatnik::Notatka::wczytaj(&nazwa) {
             Ok(notatka) => {
                 self.aktywna = Some(nazwa);
+                self.format_aktywnej = notatka.format;
                 self.tytul = notatka.tytul;
                 self.tagi = notatka.tagi.join(", ");
                 self.data_zapisu = notatka.data_zapisu;
+                self.przypieta = notatka.przypieta;
                 self.tresc = text_editor::Content::with_text(&notatka.tresc);
+                if self.tryb_podgladu {
+                    self.odswiez_podglad_markdown();
+                } else {
+                    self.podglad_markdown.clear();
+                }
                 self.zmieniona = false;
                 self.komunikat.clear();
             }
             Err(e) => {
-                self.komunikat = format!("Błąd odczytu: {e}");
+                self.komunikat = format!("{}: {e}", t.blad_odczytu);
             }
         }
     }
@@ -323,9 +314,10 @@ impl NotatnikApp {
 
     /// Zapisuje bieżącą notatkę. Zwraca `true`, jeśli zapis się udał.
     fn zapisz_biezaca(&mut self) -> bool {
+        let t = self.teksty();
         let tytul = self.tytul.trim().to_string();
         if tytul.is_empty() {
-            self.komunikat = "Tytuł nie może być pusty".to_string();
+            self.komunikat = t.tytul_pusty.to_string();
             return false;
         }
 
@@ -339,20 +331,23 @@ impl NotatnikApp {
             .as_deref()
             .is_some_and(|p| p.to_lowercase() == tytul.to_lowercase());
         if zmiana_nazwy && zajety && !to_ta_sama {
-            self.komunikat = "Notatka o takim tytule już istnieje".to_string();
+            self.komunikat = t.tytul_zajety.to_string();
             return false;
         }
 
         let tagi: Vec<String> = self
             .tagi
             .split(',')
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .collect();
 
         let mut notatka = notatnik::Notatka::nowa(tytul.clone(), self.tresc.text(), tagi);
-        if let Err(e) = notatka.zapisz() {
-            self.komunikat = format!("Błąd zapisu: {e}");
+        notatka.przypieta = self.przypieta;
+        notatka.format = self.format_aktywnej;
+
+        if let Err(e) = notatka.zapisz_w_formacie(self.ustawienia.format_zapisu) {
+            self.komunikat = format!("{}: {e}", t.blad_zapisu);
             return false;
         }
 
@@ -364,10 +359,11 @@ impl NotatnikApp {
         }
 
         self.aktywna = Some(tytul);
+        self.format_aktywnej = notatka.format;
         self.data_zapisu = notatka.data_zapisu;
         self.zmieniona = false;
         self.odswiez_notatki();
-        self.komunikat = "Zapisano".to_string();
+        self.komunikat = t.zapisano.to_string();
         true
     }
 
@@ -375,7 +371,8 @@ impl NotatnikApp {
         !matches!(self.dialog, OknoDialogowe::Brak)
     }
 
-    fn update(&mut self, message: Message) {
+    fn update(&mut self, message: Message) -> Task<Message> {
+        let t = self.teksty();
         match message {
             Message::WybierzNotatke(nazwa) => {
                 if self.aktywna.as_deref() != Some(nazwa.as_str()) {
@@ -384,10 +381,18 @@ impl NotatnikApp {
             }
             Message::OdswiezListe => {
                 self.odswiez_notatki();
-                self.komunikat = "Odświeżono listę".to_string();
+                self.komunikat = t.odswiezono_liste.to_string();
             }
             Message::PrzelaczListe => {
-                self.pokaz_liste = !self.pokaz_liste;
+                if !self.dialog_otwarty() {
+                    self.pokaz_liste = !self.pokaz_liste;
+                }
+            }
+            Message::FokusujSzukanie => {
+                if !self.dialog_otwarty() {
+                    self.pokaz_liste = true;
+                    return Task::batch([operation::focus(self.szukaj_id.clone())]);
+                }
             }
             Message::ZmienionoSzukanie(fraza) => {
                 self.szukaj = fraza;
@@ -418,9 +423,40 @@ impl NotatnikApp {
                 }
                 self.tresc.perform(action);
             }
+            Message::PrzelaczPrzypiecie => {
+                if !self.dialog_otwarty() {
+                    self.przypieta = !self.przypieta;
+                    if !self.zmieniona && self.aktywna.is_some() {
+                        self.zapisz_biezaca();
+                    } else {
+                        self.zmieniona = true;
+                    }
+                }
+            }
+            Message::PrzelaczPodglad => {
+                if !self.dialog_otwarty() {
+                    self.tryb_podgladu = !self.tryb_podgladu;
+                    if self.tryb_podgladu {
+                        self.odswiez_podglad_markdown();
+                    }
+                }
+            }
+            Message::KliknietoLinkMarkdown(uri) => {
+                self.komunikat = uri;
+            }
             Message::Zapisz => {
                 if !self.dialog_otwarty() {
                     self.zapisz_biezaca();
+                }
+            }
+            Message::AutoZapisTick => {
+                if self.ustawienia.auto_zapis
+                    && self.zmieniona
+                    && !self.tytul.trim().is_empty()
+                    && !self.dialog_otwarty()
+                    && self.zapisz_biezaca()
+                {
+                    self.komunikat = t.auto_zapisano.to_string();
                 }
             }
             Message::OtworzPotwierdzenieUsuniecia => {
@@ -431,17 +467,17 @@ impl NotatnikApp {
             Message::PotwierdzUsuniecie => {
                 self.dialog = OknoDialogowe::Brak;
                 let Some(nazwa) = self.aktywna.take() else {
-                    return;
+                    return Task::none();
                 };
                 match notatnik::usun_notatke(&nazwa) {
                     Ok(_) => {
                         self.odswiez_notatki();
                         self.wyczysc_edytor();
-                        self.komunikat = format!("Usunięto „{nazwa}”");
+                        self.komunikat = format!("{} „{nazwa}”", t.usunieto_prefix);
                     }
                     Err(e) => {
                         self.aktywna = Some(nazwa);
-                        self.komunikat = format!("Błąd usuwania: {e}");
+                        self.komunikat = format!("{}: {e}", t.blad_usuwania);
                     }
                 }
             }
@@ -462,36 +498,117 @@ impl NotatnikApp {
                 }
             }
             Message::OtworzUstawienia => {
-                self.dialog = OknoDialogowe::Ustawienia;
+                if matches!(
+                    self.dialog,
+                    OknoDialogowe::Brak | OknoDialogowe::PotwierdzKonwersje
+                ) {
+                    self.dialog = OknoDialogowe::Ustawienia;
+                }
+            }
+            Message::ZmienionoJezyk(jezyk) => {
+                self.ustawienia.jezyk = jezyk;
+                let _ = self.ustawienia.zapisz();
+                self.komunikat.clear();
             }
             Message::ZmienionoMotyw(motyw) => {
                 self.ustawienia.motyw = motyw;
-                self.ustawienia.zapisz();
+                let _ = self.ustawienia.zapisz();
             }
             Message::ZmienionoRozmiarCzcionki(rozmiar) => {
                 self.ustawienia.rozmiar_czcionki = rozmiar;
-                self.ustawienia.zapisz();
+                let _ = self.ustawienia.zapisz();
             }
             Message::ZmienionoTloHex(hex) => {
                 self.ustawienia.tlo_hex = hex;
-                self.ustawienia.zapisz();
+                let _ = self.ustawienia.zapisz();
             }
             Message::ZmienionoTekstHex(hex) => {
                 self.ustawienia.tekst_hex = hex;
-                self.ustawienia.zapisz();
+                let _ = self.ustawienia.zapisz();
             }
             Message::ZmienionoAkcentHex(hex) => {
                 self.ustawienia.akcent_hex = hex;
-                self.ustawienia.zapisz();
+                let _ = self.ustawienia.zapisz();
+            }
+            Message::ZmienionoFormatZapisu(format) => {
+                self.ustawienia.format_zapisu = format;
+                let _ = self.ustawienia.zapisz();
+            }
+            Message::OtworzPotwierdzenieKonwersji => {
+                self.dialog = OknoDialogowe::PotwierdzKonwersje;
+            }
+            Message::PotwierdzKonwersje => {
+                match notatnik::konwertuj_notatki(self.ustawienia.format_zapisu) {
+                    Ok(ile) => {
+                        self.odswiez_notatki();
+                        if let Some(nazwa) = &self.aktywna {
+                            self.format_aktywnej = self
+                                .notatki
+                                .iter()
+                                .find(|n| n.tytul == *nazwa)
+                                .and_then(|n| n.format);
+                        }
+                        self.komunikat = format!("{} {ile}", t.przekonwertowano_prefix);
+                    }
+                    Err(e) => {
+                        self.komunikat = format!("{}: {e}", t.blad_zapisu);
+                    }
+                }
+                self.dialog = OknoDialogowe::Ustawienia;
+            }
+            Message::ZmienionoSortowanie(sortowanie) => {
+                self.ustawienia.sortowanie = sortowanie;
+                let _ = self.ustawienia.zapisz();
+                notatnik::sortuj_notatki(&mut self.notatki, self.ustawienia.sortowanie);
+            }
+            Message::PrzelaczAutoZapis(wlaczony) => {
+                self.ustawienia.auto_zapis = wlaczony;
+                let _ = self.ustawienia.zapisz();
+            }
+            Message::WybierzFolderNotatek => {
+                let aktualny = notatnik::katalog_notatek();
+                let mut okno_wyboru = rfd::FileDialog::new();
+                if aktualny.exists() {
+                    okno_wyboru = okno_wyboru.set_directory(&aktualny);
+                }
+                if let Some(sciezka) = okno_wyboru.pick_folder() {
+                    self.ustawienia.wlasny_katalog_notatek =
+                        Some(sciezka.to_string_lossy().into_owned());
+                    let _ = self.ustawienia.zapisz();
+                    let _ = notatnik::przygotuj_katalog();
+                    self.odswiez_notatki();
+                    if !self.zmieniona {
+                        self.wyczysc_edytor();
+                    } else {
+                        self.aktywna = None;
+                        self.format_aktywnej = None;
+                    }
+                }
+            }
+            Message::DomyslnyFolderNotatek => {
+                self.ustawienia.wlasny_katalog_notatek = None;
+                let _ = self.ustawienia.zapisz();
+                let _ = notatnik::przygotuj_katalog();
+                self.odswiez_notatki();
+                if !self.zmieniona {
+                    self.wyczysc_edytor();
+                } else {
+                    self.aktywna = None;
+                    self.format_aktywnej = None;
+                }
             }
             Message::ResetujUstawienia => {
                 self.ustawienia = Ustawienia::default();
-                self.ustawienia.zapisz();
+                let _ = self.ustawienia.zapisz();
+                let _ = notatnik::przygotuj_katalog();
+                self.odswiez_notatki();
+                self.komunikat.clear();
             }
             Message::ZamknijDialog => {
                 self.dialog = OknoDialogowe::Brak;
             }
         }
+        Task::none()
     }
 
     // -----------------------------------------------------------------------
@@ -499,9 +616,10 @@ impl NotatnikApp {
     // -----------------------------------------------------------------------
 
     fn view(&self) -> Element<'_, Message> {
+        let t = self.teksty();
         let uklad = row![]
-            .push(self.pokaz_liste.then(|| self.view_lewy_panel()))
-            .push(self.view_prawy_panel())
+            .push(self.pokaz_liste.then(|| self.view_lewy_panel(t)))
+            .push(self.view_prawy_panel(t))
             .width(Length::Fill)
             .height(Length::Fill);
 
@@ -513,18 +631,23 @@ impl NotatnikApp {
                 let nazwa = self.aktywna.as_deref().unwrap_or("");
                 modal(
                     glowny_widok,
-                    self.view_dialog_usuniecia(nazwa),
+                    self.view_dialog_usuniecia(t, nazwa),
                     Message::ZamknijDialog,
                 )
             }
             OknoDialogowe::NiezapisaneZmiany(_) => modal(
                 glowny_widok,
-                self.view_dialog_niezapisanych(),
+                self.view_dialog_niezapisanych(t),
                 Message::ZamknijDialog,
             ),
             OknoDialogowe::Ustawienia => modal(
                 glowny_widok,
-                self.view_dialog_ustawien(),
+                self.view_dialog_ustawien(t),
+                Message::ZamknijDialog,
+            ),
+            OknoDialogowe::PotwierdzKonwersje => modal(
+                glowny_widok,
+                self.view_dialog_konwersji(t),
                 Message::ZamknijDialog,
             ),
         }
@@ -550,7 +673,7 @@ impl NotatnikApp {
                 .any(|t| t.to_lowercase().contains(fraza_tagu))
     }
 
-    fn view_lewy_panel(&self) -> Element<'_, Message> {
+    fn view_lewy_panel(&self, t: &'static Teksty) -> Element<'_, Message> {
         // Znaczniki do filtrowania (zawijane do kolejnych wierszy).
         let tagi = notatnik::zbierz_tagi(&self.notatki);
         let filtry = (!tagi.is_empty()).then(|| {
@@ -576,17 +699,34 @@ impl NotatnikApp {
             let mut podpis = notatka.data_zapisu.clone();
             if !notatka.tagi.is_empty() {
                 let tagi_tekst: Vec<String> =
-                    notatka.tagi.iter().map(|t| format!("#{t}")).collect();
+                    notatka.tagi.iter().map(|tag| format!("#{tag}")).collect();
                 if !podpis.is_empty() {
                     podpis.push_str("  ·  ");
                 }
                 podpis.push_str(&tagi_tekst.join(" "));
             }
 
+            let naglowek_notatki: Element<'_, Message> = if notatka.przypieta {
+                row![
+                    container(text("[PIN]").size(10).font(POGRUBIONY).style(text::primary),)
+                        .padding([1, 5])
+                        .style(styl_znacznika),
+                    text(&notatka.tytul).size(14).wrapping(text::Wrapping::None),
+                ]
+                .spacing(6)
+                .align_y(Center)
+                .into()
+            } else {
+                text(&notatka.tytul)
+                    .size(14)
+                    .wrapping(text::Wrapping::None)
+                    .into()
+            };
+
             lista = lista.push(
                 button(
                     column![
-                        text(&notatka.tytul).size(14).wrapping(text::Wrapping::None),
+                        naglowek_notatki,
                         text(podpis)
                             .size(11)
                             .style(przygaszony)
@@ -603,9 +743,9 @@ impl NotatnikApp {
 
         if licznik == 0 {
             let pusty_tekst = if self.notatki.is_empty() {
-                "Nie masz jeszcze notatek.\nKliknij „Nowa”, aby zacząć."
+                t.brak_notatek
             } else {
-                "Brak dopasowań."
+                t.brak_dopasowan
             };
             lista =
                 lista.push(container(text(pusty_tekst).size(13).style(przygaszony)).padding(12));
@@ -614,15 +754,16 @@ impl NotatnikApp {
         container(
             column![
                 row![
-                    text("Notatki").size(20).font(POGRUBIONY),
+                    text(t.notatki_naglowek).size(20).font(POGRUBIONY),
                     space().width(Length::Fill),
-                    button(text("+ Nowa").size(13))
+                    button(text(t.przycisk_nowa).size(13))
                         .style(styl_glowny)
                         .padding([6, 14])
                         .on_press(Message::NowaNotatka),
                 ]
                 .align_y(Center),
-                text_input("Szukaj w notatkach…", &self.szukaj)
+                text_input(t.szukaj_placeholder, &self.szukaj)
+                    .id(self.szukaj_id.clone())
                     .on_input(Message::ZmienionoSzukanie)
                     .size(13)
                     .padding([8, 12])
@@ -632,12 +773,12 @@ impl NotatnikApp {
             .push(scrollable(lista).height(Length::Fill))
             .push(
                 row![
-                    button(text("Odśwież").size(13))
+                    button(text(t.odswiez).size(13))
                         .style(styl_duch)
                         .padding([6, 10])
                         .on_press(Message::OdswiezListe),
                     space().width(Length::Fill),
-                    button(text("Ustawienia").size(13))
+                    button(text(t.ustawienia).size(13))
                         .style(styl_duch)
                         .padding([6, 10])
                         .on_press(Message::OtworzUstawienia),
@@ -653,12 +794,12 @@ impl NotatnikApp {
         .into()
     }
 
-    fn view_prawy_panel(&self) -> Element<'_, Message> {
+    fn view_prawy_panel(&self, t: &'static Teksty) -> Element<'_, Message> {
         let przycisk_paska = button(
             text(if self.pokaz_liste {
-                "«  Ukryj listę"
+                t.ukryj_liste
             } else {
-                "»  Pokaż listę"
+                t.pokaz_liste
             })
             .size(13),
         )
@@ -667,22 +808,46 @@ impl NotatnikApp {
         .on_press(Message::PrzelaczListe);
 
         let przycisk_ustawienia = (!self.pokaz_liste).then(|| {
-            button(text("Ustawienia").size(13))
+            button(text(t.ustawienia).size(13))
                 .style(styl_duch)
                 .padding([6, 10])
                 .on_press(Message::OtworzUstawienia)
         });
 
+        let przycisk_przypiecia = button(
+            text(if self.przypieta {
+                t.odepnij
+            } else {
+                t.przypnij
+            })
+            .size(13),
+        )
+        .style(styl_przelacznika(self.przypieta))
+        .padding([6, 10])
+        .on_press(Message::PrzelaczPrzypiecie);
+
+        let przycisk_podgladu = button(
+            text(if self.tryb_podgladu {
+                t.edycja
+            } else {
+                t.podglad
+            })
+            .size(13),
+        )
+        .style(styl_przelacznika(self.tryb_podgladu))
+        .padding([6, 10])
+        .on_press(Message::PrzelaczPodglad);
+
         let przycisk_usun = self.aktywna.as_ref().map(|_| {
-            button(text("Usuń").size(13))
+            button(text(t.usun).size(13))
                 .style(styl_usun)
-                .padding([6, 12])
+                .padding([6, 10])
                 .on_press(Message::OtworzPotwierdzenieUsuniecia)
         });
 
         let wskaznik = if self.zmieniona {
             Some(
-                text("● Niezapisane zmiany")
+                text(t.niezapisane_zmiany)
                     .size(12)
                     .style(|theme: &Theme| text::Style {
                         color: Some(theme.extended_palette().warning.base.color),
@@ -697,14 +862,16 @@ impl NotatnikApp {
         let pasek_gorny = row![przycisk_paska, space().width(Length::Fill)]
             .push(wskaznik)
             .push(przycisk_ustawienia)
+            .push(przycisk_przypiecia)
+            .push(przycisk_podgladu)
             .push(przycisk_usun)
             .push(
-                button(text("Zapisz").size(13))
+                button(text(t.zapisz).size(13))
                     .style(styl_glowny)
-                    .padding([6, 18])
+                    .padding([6, 16])
                     .on_press(Message::Zapisz),
             )
-            .spacing(10)
+            .spacing(8)
             .align_y(Center);
 
         // Podgląd znaczników wpisanych w polu poniżej.
@@ -712,7 +879,7 @@ impl NotatnikApp {
             .tagi
             .split(',')
             .map(str::trim)
-            .filter(|t| !t.is_empty())
+            .filter(|tag| !tag.is_empty())
             .map(|tag| {
                 container(text(format!("#{tag}")).size(12).style(text::primary))
                     .padding([2, 10])
@@ -722,38 +889,68 @@ impl NotatnikApp {
             .collect();
 
         let stopka_data = if self.data_zapisu.is_empty() {
-            "Niezapisana".to_string()
+            t.niezapisana.to_string()
         } else {
-            format!("Zapisano: {}", self.data_zapisu)
+            format!("{} {}", t.etykieta_zapisano, self.data_zapisu)
         };
         let tekst = self.tresc.text();
         let slowa = tekst.split_whitespace().count();
-        let statystyki = format!("{slowa} słów · {} znaków", tekst.chars().count());
+        let statystyki = format!(
+            "{slowa} {} · {} {}",
+            t.slowa,
+            tekst.chars().count(),
+            t.znaki
+        );
+
+        let glowna_tresc: Element<'_, Message> = if self.tryb_podgladu {
+            let rozmiar = f32::from(self.ustawienia.rozmiar_czcionki);
+            let podglad_element: Element<'_, Message> = if self.podglad_markdown.is_empty() {
+                text(t.tresc_placeholder)
+                    .size(rozmiar)
+                    .style(przygaszony)
+                    .into()
+            } else {
+                let ustawienia_md = markdown::Settings::with_text_size(rozmiar, self.theme());
+                markdown::view(&self.podglad_markdown, ustawienia_md)
+                    .map(Message::KliknietoLinkMarkdown)
+            };
+
+            scrollable(
+                container(podglad_element)
+                    .padding([14, 0])
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill)
+            .into()
+        } else {
+            text_editor(&self.tresc)
+                .placeholder(t.tresc_placeholder)
+                .on_action(Message::EdycjaTresci)
+                .size(f32::from(self.ustawienia.rozmiar_czcionki))
+                .line_height(1.6_f32)
+                .padding([14, 0])
+                .height(Length::Fill)
+                .style(styl_edytora_bez_ramki)
+                .into()
+        };
 
         let obszar_pisania = container(
             column![
-                text_input("Tytuł", &self.tytul)
+                text_input(t.tytul_placeholder, &self.tytul)
                     .on_input(Message::ZmienionoTytul)
                     .size(34)
                     .font(POGRUBIONY)
                     .padding([6, 0])
                     .style(styl_pola_bez_ramki),
                 row(chipy_tagow).spacing(6).align_y(Center).push(
-                    text_input("dodaj tagi, oddzielaj przecinkiem", &self.tagi)
+                    text_input(t.tagi_placeholder, &self.tagi)
                         .on_input(Message::ZmienionoTagi)
                         .size(13)
                         .padding([4, 0])
                         .style(styl_pola_bez_ramki),
                 ),
                 rule::horizontal(1),
-                text_editor(&self.tresc)
-                    .placeholder("Zacznij pisać…")
-                    .on_action(Message::EdycjaTresci)
-                    .size(f32::from(self.ustawienia.rozmiar_czcionki))
-                    .line_height(1.6_f32)
-                    .padding([14, 0])
-                    .height(Length::Fill)
-                    .style(styl_edytora_bez_ramki),
+                glowna_tresc,
                 row![
                     text(stopka_data).size(12).style(przygaszony),
                     space().width(Length::Fill),
@@ -781,22 +978,27 @@ impl NotatnikApp {
         .into()
     }
 
-    fn view_dialog_usuniecia<'a>(&'a self, nazwa: &'a str) -> Element<'a, Message> {
+    fn view_dialog_usuniecia<'a>(
+        &'a self,
+        t: &'static Teksty,
+        nazwa: &'a str,
+    ) -> Element<'a, Message> {
         container(
             column![
-                text("Usunąć notatkę?").size(20).font(POGRUBIONY),
+                text(t.dialog_usun_tytul).size(20).font(POGRUBIONY),
                 text(format!(
-                    "Notatka „{nazwa}” zostanie trwale usunięta. Tej operacji nie można cofnąć."
+                    "{}{nazwa}{}",
+                    t.dialog_usun_pytanie_przed, t.dialog_usun_pytanie_po
                 ))
                 .size(14)
                 .style(przygaszony),
                 row![
                     space().width(Length::Fill),
-                    button(text("Anuluj").size(13))
+                    button(text(t.anuluj).size(13))
                         .style(styl_duch)
                         .padding([8, 16])
                         .on_press(Message::ZamknijDialog),
-                    button(text("Usuń").size(13))
+                    button(text(t.potwierdz_usun).size(13))
                         .style(styl_usun_pelny)
                         .padding([8, 18])
                         .on_press(Message::PotwierdzUsuniecie),
@@ -812,24 +1014,22 @@ impl NotatnikApp {
         .into()
     }
 
-    fn view_dialog_niezapisanych(&self) -> Element<'_, Message> {
+    fn view_dialog_niezapisanych(&self, t: &'static Teksty) -> Element<'_, Message> {
         container(
             column![
-                text("Niezapisane zmiany").size(20).font(POGRUBIONY),
-                text("Ta notatka ma zmiany, które nie zostały zapisane. Co chcesz zrobić?")
-                    .size(14)
-                    .style(przygaszony),
+                text(t.dialog_niezapisane_tytul).size(20).font(POGRUBIONY),
+                text(t.dialog_niezapisane_opis).size(14).style(przygaszony),
                 row![
-                    button(text("Anuluj").size(13))
+                    button(text(t.anuluj).size(13))
                         .style(styl_duch)
                         .padding([8, 14])
                         .on_press(Message::ZamknijDialog),
                     space().width(Length::Fill),
-                    button(text("Odrzuć").size(13))
+                    button(text(t.odrzuc).size(13))
                         .style(styl_usun)
                         .padding([8, 14])
                         .on_press(Message::OdrzucZmiany),
-                    button(text("Zapisz i kontynuuj").size(13))
+                    button(text(t.zapisz_i_kontynuuj).size(13))
                         .style(styl_glowny)
                         .padding([8, 16])
                         .on_press(Message::ZapiszIKontynuuj),
@@ -845,7 +1045,37 @@ impl NotatnikApp {
         .into()
     }
 
-    fn view_dialog_ustawien(&self) -> Element<'_, Message> {
+    fn view_dialog_konwersji(&self, t: &'static Teksty) -> Element<'_, Message> {
+        let format_nazwa = self.ustawienia.format_zapisu.to_string();
+        container(
+            column![
+                text(t.dialog_konwersji_tytul).size(20).font(POGRUBIONY),
+                text(format!("{} ({format_nazwa})", t.dialog_konwersji_opis))
+                    .size(14)
+                    .style(przygaszony),
+                row![
+                    space().width(Length::Fill),
+                    button(text(t.anuluj).size(13))
+                        .style(styl_duch)
+                        .padding([8, 16])
+                        .on_press(Message::OtworzUstawienia),
+                    button(text(t.potwierdz_konwersje).size(13))
+                        .style(styl_glowny)
+                        .padding([8, 18])
+                        .on_press(Message::PotwierdzKonwersje),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            ]
+            .spacing(16),
+        )
+        .padding(26)
+        .width(Length::Fixed(450.0))
+        .style(styl_karty)
+        .into()
+    }
+
+    fn view_dialog_ustawien(&self, t: &'static Teksty) -> Element<'_, Message> {
         let pole_koloru = |etykieta: &'static str,
                            wartosc: &String,
                            podpowiedz: &'static str,
@@ -881,22 +1111,22 @@ impl NotatnikApp {
 
         let edytor_kolorow = (self.ustawienia.motyw == MOTYW_WLASNY).then(|| {
             column![
-                text("Własna paleta (HEX, np. #161822)").size(13),
+                text(t.wlasna_paleta_etykieta).size(13),
                 row![
                     pole_koloru(
-                        "Tło",
+                        t.kolor_tlo,
                         &self.ustawienia.tlo_hex,
                         "#161822",
                         Message::ZmienionoTloHex
                     ),
                     pole_koloru(
-                        "Tekst",
+                        t.kolor_tekst,
                         &self.ustawienia.tekst_hex,
                         "#e6e8f0",
                         Message::ZmienionoTekstHex
                     ),
                     pole_koloru(
-                        "Akcent",
+                        t.kolor_akcent,
                         &self.ustawienia.akcent_hex,
                         "#7aa2f7",
                         Message::ZmienionoAkcentHex
@@ -907,67 +1137,152 @@ impl NotatnikApp {
             .spacing(8)
         });
 
-        container(
+        let opcje_sortowania = row(Sortowanie::ALL.iter().map(|&tryb| {
+            let aktywny = self.ustawienia.sortowanie == tryb;
+            button(text(tryb.etykieta(t)).size(13))
+                .padding([6, 14])
+                .style(styl_chip(aktywny))
+                .on_press(Message::ZmienionoSortowanie(tryb))
+                .into()
+        }))
+        .spacing(8);
+
+        let aktywna_sciezka = notatnik::katalog_notatek().display().to_string();
+
+        let tresc_ustawien = column![
             column![
-                text("Ustawienia").size(20).font(POGRUBIONY),
-                column![
-                    text("Motyw aplikacji").size(14),
+                text(t.jezyk_etykieta).size(14),
+                pick_list(
+                    Jezyk::ALL,
+                    Some(self.ustawienia.jezyk),
+                    Message::ZmienionoJezyk
+                )
+                .width(Length::Fill),
+            ]
+            .spacing(6),
+            column![
+                text(t.motyw_etykieta).size(14),
+                pick_list(
+                    lista_motywow(),
+                    Some(&self.ustawienia.motyw),
+                    Message::ZmienionoMotyw
+                )
+                .width(Length::Fill),
+            ]
+            .spacing(6),
+        ]
+        .push(edytor_kolorow)
+        .push(
+            column![
+                text(format!(
+                    "{}: {} px",
+                    t.rozmiar_czcionki_etykieta, self.ustawienia.rozmiar_czcionki
+                ))
+                .size(14),
+                slider(
+                    12..=28,
+                    self.ustawienia.rozmiar_czcionki,
+                    Message::ZmienionoRozmiarCzcionki,
+                ),
+            ]
+            .spacing(6),
+        )
+        .push(
+            column![
+                text(t.format_zapisu_etykieta).size(14),
+                row![
                     pick_list(
-                        Ustawienia::lista_motywow(),
-                        Some(&self.ustawienia.motyw),
-                        Message::ZmienionoMotyw
+                        FormatZapisu::ALL,
+                        Some(self.ustawienia.format_zapisu),
+                        Message::ZmienionoFormatZapisu
                     )
                     .width(Length::Fill),
+                    button(text(t.konwertuj_istniejace).size(13))
+                        .style(styl_duch)
+                        .padding([8, 12])
+                        .on_press(Message::OtworzPotwierdzenieKonwersji),
                 ]
-                .spacing(6),
+                .spacing(8)
+                .align_y(Center),
             ]
-            .push(edytor_kolorow)
-            .push(
-                column![
+            .spacing(6),
+        )
+        .push(column![text(t.sortowanie_etykieta).size(14), opcje_sortowania].spacing(6))
+        .push(
+            toggler(self.ustawienia.auto_zapis)
+                .label(t.auto_zapis_etykieta)
+                .on_toggle(Message::PrzelaczAutoZapis)
+                .text_size(14)
+                .spacing(10),
+        )
+        .push(
+            column![
+                text(t.folder_notatek_etykieta).size(14),
+                text(format!("{} {aktywna_sciezka}", t.dane_zapisywane_w))
+                    .size(12)
+                    .style(przygaszony),
+                row![
+                    button(text(t.wybierz_folder).size(13))
+                        .style(styl_duch)
+                        .padding([6, 12])
+                        .on_press(Message::WybierzFolderNotatek),
+                    button(text(t.folder_domyslny).size(13))
+                        .style(styl_duch)
+                        .padding([6, 12])
+                        .on_press_maybe(
+                            self.ustawienia
+                                .wlasny_katalog_notatek
+                                .as_ref()
+                                .map(|_| Message::DomyslnyFolderNotatek),
+                        ),
+                ]
+                .spacing(8),
+            ]
+            .spacing(6),
+        )
+        .spacing(14)
+        .padding([0, 4]);
+
+        let status_konwersji =
+            (!self.komunikat.is_empty()).then(|| text(&self.komunikat).size(12).style(przygaszony));
+
+        container(
+            column![
+                row![
+                    text(t.ustawienia_tytul).size(20).font(POGRUBIONY),
+                    space().width(Length::Fill),
                     text(format!(
-                        "Rozmiar czcionki edytora: {} px",
-                        self.ustawienia.rozmiar_czcionki
+                        "{} v{}",
+                        t.tytul_aplikacji,
+                        env!("CARGO_PKG_VERSION")
                     ))
-                    .size(14),
-                    slider(
-                        12..=28,
-                        self.ustawienia.rozmiar_czcionki,
-                        Message::ZmienionoRozmiarCzcionki,
-                    ),
+                    .size(12)
+                    .style(przygaszony),
                 ]
-                .spacing(6),
-            )
-            .push(rule::horizontal(1))
-            .push(
-                column![
-                    text("Dane zapisywane są w:").size(12).style(przygaszony),
-                    text(notatnik::katalog_notatek().display().to_string())
-                        .size(12)
-                        .style(przygaszony),
-                    text(format!("Notatnik v{}", env!("CARGO_PKG_VERSION")))
-                        .size(12)
-                        .style(przygaszony),
-                ]
-                .spacing(2),
-            )
+                .align_y(Center),
+                scrollable(tresc_ustawien).width(Length::Fill),
+                rule::horizontal(1),
+            ]
+            .push(status_konwersji)
             .push(
                 row![
-                    button(text("Domyślne").size(13))
+                    button(text(t.domyslne).size(13))
                         .style(styl_duch)
                         .padding([8, 14])
                         .on_press(Message::ResetujUstawienia),
                     space().width(Length::Fill),
-                    button(text("Gotowe").size(13))
+                    button(text(t.gotowe).size(13))
                         .style(styl_glowny)
                         .padding([8, 20])
                         .on_press(Message::ZamknijDialog),
                 ]
                 .align_y(Center),
             )
-            .spacing(16),
+            .spacing(14),
         )
-        .padding(26)
-        .width(Length::Fixed(520.0))
+        .padding(24)
+        .width(Length::Fixed(540.0))
+        .max_height(640.0)
         .style(styl_karty)
         .into()
     }
@@ -978,8 +1293,14 @@ fn skrot_klawiszowy(klawisz: &keyboard::Key, modyfikatory: keyboard::Modifiers) 
     use keyboard::key::Named;
 
     match klawisz.as_ref() {
-        Key::Character("s") if modyfikatory.command() => Some(Message::Zapisz),
-        Key::Character("n") if modyfikatory.command() => Some(Message::NowaNotatka),
+        Key::Character(c) if modyfikatory.command() => match c.to_ascii_lowercase().as_str() {
+            "s" => Some(Message::Zapisz),
+            "n" => Some(Message::NowaNotatka),
+            "b" => Some(Message::PrzelaczListe),
+            "f" => Some(Message::FokusujSzukanie),
+            "," => Some(Message::OtworzUstawienia),
+            _ => None,
+        },
         Key::Named(Named::Escape) => Some(Message::ZamknijDialog),
         _ => None,
     }
@@ -1016,20 +1337,44 @@ fn styl_glowny(theme: &Theme, status: button::Status) -> button::Style {
 /// Przezroczysty przycisk, który podświetla się po najechaniu.
 fn styl_duch(theme: &Theme, status: button::Status) -> button::Style {
     let paleta = theme.extended_palette();
-    let tlo = match status {
-        button::Status::Hovered | button::Status::Pressed => {
-            Some(z_alfa(paleta.background.strong.color, 0.5))
-        }
-        _ => None,
+    let (tlo, tekst) = match status {
+        button::Status::Hovered | button::Status::Pressed => (
+            Some(z_alfa(paleta.background.strong.color, 0.5)),
+            paleta.background.base.text,
+        ),
+        button::Status::Disabled => (None, z_alfa(paleta.background.base.text, 0.35)),
+        _ => (None, paleta.background.base.text),
     };
     button::Style {
         background: tlo.map(Background::Color),
-        text_color: paleta.background.base.text,
+        text_color: tekst,
         border: Border {
             radius: 10.0.into(),
             ..Border::default()
         },
         ..button::Style::default()
+    }
+}
+
+/// Przycisk przełącznika (np. Przypnij / Podgląd) z subtelnym akcentem po włączeniu.
+fn styl_przelacznika(aktywny: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        if !aktywny {
+            return styl_duch(theme, status);
+        }
+        let paleta = theme.extended_palette();
+        let najechany = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let alfa = if najechany { 0.28 } else { 0.18 };
+        button::Style {
+            background: Some(Background::Color(z_alfa(paleta.primary.base.color, alfa))),
+            text_color: paleta.primary.base.color,
+            border: Border {
+                radius: 10.0.into(),
+                width: 1.0,
+                color: z_alfa(paleta.primary.base.color, 0.4),
+            },
+            ..button::Style::default()
+        }
     }
 }
 

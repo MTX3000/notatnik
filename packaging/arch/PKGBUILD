@@ -1,10 +1,10 @@
 pkgname=notatnik
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Minimalistyczny notatnik w Ruście (GUI iced + CLI)"
 arch=('x86_64')
 url="https://github.com/MTX3000/notatnik"
-license=('custom')
+license=('MIT')
 depends=('gcc-libs' 'glibc' 'libxkbcommon')
 optdepends=(
     'vulkan-icd-loader: akceleracja GPU przez Vulkan'
@@ -26,6 +26,7 @@ package() {
     cd "$pkgname-$pkgver"
     install -Dm755 target/release/notatnik "$pkgdir/usr/bin/notatnik"
     install -Dm755 target/release/notatnik-gui "$pkgdir/usr/bin/notatnik-gui"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 assets/notatnik.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/notatnik.png"
     install -dm755 "$pkgdir/usr/share/applications"
     sed 's|@BIN@|/usr/bin|g' packaging/linux/notatnik.desktop > "$pkgdir/usr/share/applications/notatnik.desktop"
