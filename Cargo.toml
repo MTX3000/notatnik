@@ -1,8 +1,8 @@
 [package]
 name = "notatnik"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.99"
 license = "MIT"
 description = "Minimalistyczny notatnik z interfejsem graficznym (iced) i wierszem poleceń"
 readme = "README.md"
@@ -15,10 +15,12 @@ default-run = "notatnik-gui"
 [dependencies]
 chrono = "0.4.46"
 dirs = "7.0.0"
-iced = { version = "0.14.0", features = ["markdown", "smol"] }
+iced = { version = "0.14.0", features = ["markdown", "smol", "svg"] }
+latex-rust = "3.0.3"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+unicodeit = "0.2.2"
 
 [build-dependencies]
 winresource = "0.1.34"

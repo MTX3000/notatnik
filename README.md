@@ -22,18 +22,18 @@
 
 **Notatnik** is a fast, lightweight note-taking app written in Rust, combining a modern GPU-accelerated GUI (`notatnik-gui`, powered by [iced](https://iced.rs)) with a full-featured terminal CLI (`notatnik`).
 
-### Features (`v0.2.0`)
+### Features (`v0.3.0`)
 
 - **Bilingual interface (EN / PL)** — switch between Polish and English in Settings or via `notatnik --lang <pl|en>`
 - **Multiple storage formats + converter** — save notes as **JSON** (`.json`), **Markdown** with YAML frontmatter (`.md`), or **Plain Text** (`.txt`), and batch-convert existing notes from Settings or CLI
-- **Markdown preview** — switch between the multi-line editor and rendered Markdown preview
+- **Live Markdown split preview & LaTeX math** — switch between *Edit | Split | Preview* (`Ctrl+P`), with natural line breaks and selectable `$...$` / `$$...$$` math rendering in Settings (**Unicode** lightweight or **Graphical LaTeX SVG**)
 - **Pinning & sorting** — pin important notes to the top; sort by *Recently edited* or *Alphabetical (A–Z)*
 - **Auto-save** — optional automatic saving while editing
 - **Search & tags** — instant search across titles, contents, and tags (`#work, #home`), plus one-click tag filtering
 - **Custom notes folder** — choose any directory in Settings or set `NOTATNIK_DIR` for portable mode (e.g. USB drive)
 - **Themes & typography** — built-in `iced` themes plus a **Custom** theme with live HEX color pickers (background, text, accent) and adjustable editor font size (`12–28 px`)
 - **Workspace polish** — collapsible sidebar, word/character counter, last-saved timestamp, unsaved-changes guard, delete confirmation, and safe file renaming when changing a note's title
-- **Keyboard shortcuts** — `Ctrl+S` save · `Ctrl+N` new note · `Esc` close dialog (`Cmd` on macOS)
+- **Keyboard shortcuts** — `Ctrl+S` save · `Ctrl+N` new note · `Ctrl+F` search · `Ctrl+B` toggle list · `Ctrl+P` switch view mode · `Ctrl+,` settings · `Esc` close dialog (`Cmd` on macOS)
 - **Extended CLI** — interactive menu and scriptable commands (`list`, `read`, `add`, `delete`, `convert`, `path`, `--lang`)
 
 ### Data Paths
@@ -93,7 +93,7 @@ Extract the `.zip` archive and run `notatnik-gui.exe` (or `notatnik.exe` in a te
 
 ### Building from Source
 
-Requires **Rust 1.88+** (edition 2024).
+Requires **Rust 1.99+** (edition 2024).
 
 ```bash
 cargo run                      # run GUI
@@ -116,18 +116,18 @@ Release packaging scripts:
 
 **Notatnik** to lekka, szybka aplikacja do robienia notatek napisana w Ruście — łączy nowoczesne GUI oparte na [iced](https://iced.rs) (`notatnik-gui`) z rozbudowanym narzędziem terminalowym CLI (`notatnik`).
 
-### Funkcje (`v0.2.0`)
+### Funkcje (`v0.3.0`)
 
 - **Dwujęzyczny interfejs (PL / EN)** — przełączanie języka polskiego i angielskiego w Ustawieniach lub przez `notatnik --lang <pl|en>`
 - **Obsługa formatów JSON / Markdown / TXT + konwerter** — zapis notatek jako **JSON** (`.json`), **Markdown** z frontmatterem YAML (`.md`) lub czysty **tekst** (`.txt`) oraz masowa konwersja istniejących notatek
-- **Podgląd Markdown** — przełączanie między edytorem wielolinijkowym a sformatowanym podglądem Markdown
+- **Podgląd Markdown na żywo i wzory LaTeX** — przełączanie trybów *Edycja | Podzielony | Podgląd* (`Ctrl+P`), naturalne łamanie linii oraz renderowanie wzorów `$...$` / `$$...$$` z wyborem w Ustawieniach (**Unicode (lekki)** lub **Graficzny LaTeX (SVG)**)
 - **Przypinanie i sortowanie** — przypinanie ważnych notatek na górę listy; sortowanie *Ostatnio edytowane* lub *Alfabetycznie (A–Z)*
 - **Auto-zapis** — opcjonalne automatyczne zapisywanie zmian podczas pisania
 - **Wyszukiwanie i tagi** — szybkie wyszukiwanie po tytule, treści i tagach (`#praca, #dom`) oraz filtrowanie jednym kliknięciem w tag
 - **Własny folder notatek** — wybór dowolnego katalogu w Ustawieniach lub tryb przenośny przez zmienną środowiskową `NOTATNIK_DIR`
 - **Motywy i własna paleta** — wbudowane motywy `iced` + motyw **Własny (Custom)** z edytorem kolorów HEX (tło, tekst, akcent) oraz regulacją rozmiaru czcionki (`12–28 px`)
 - **Wygoda pracy** — chowana lista boczna, licznik słów i znaków, data ostatniego zapisu, ostrzeżenie o niezapisanych zmianach, potwierdzenie usuwania i automatyczna zmiana nazwy pliku przy zmianie tytułu
-- **Skróty klawiszowe** — `Ctrl+S` zapis · `Ctrl+N` nowa notatka · `Esc` zamknięcie okna dialogowego (`Cmd` na macOS)
+- **Skróty klawiszowe** — `Ctrl+S` zapis · `Ctrl+N` nowa notatka · `Ctrl+F` szukaj · `Ctrl+B` lista · `Ctrl+P` tryb podglądu · `Ctrl+,` ustawienia · `Esc` zamknięcie okna dialogowego (`Cmd` na macOS)
 - **Rozbudowane CLI** — interaktywne menu i bezpośrednie podkomendy (`list`, `read`, `add`, `delete`, `convert`, `path`, `--lang`)
 
 ### Gdzie zapisywane są dane
@@ -187,7 +187,7 @@ Rozpakuj archiwum `.zip` i uruchom `notatnik-gui.exe` (lub `notatnik.exe` w term
 
 ### Budowanie ze źródeł
 
-Wymagany **Rust 1.88+** (edycja 2024).
+Wymagany **Rust 1.99+** (edycja 2024).
 
 ```bash
 cargo run                      # uruchomienie GUI

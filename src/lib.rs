@@ -6,6 +6,7 @@ use std::{fs, io};
 
 pub mod config;
 pub mod i18n;
+pub mod math;
 pub mod storage;
 
 /// Nazwa folderu aplikacji w katalogach systemowych.

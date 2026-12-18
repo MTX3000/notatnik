@@ -110,6 +110,39 @@ impl fmt::Display for Sortowanie {
     }
 }
 
+/// Sposób wyświetlania wzorów matematycznych LaTeX (`$...$` / `$$...$$`) w podglądzie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TrybMatematyki {
+    Wylaczony,
+    #[default]
+    Unicode,
+    GraficznySvg,
+}
+
+impl TrybMatematyki {
+    /// Wszystkie tryby matematyki w kolejności prezentacji w ustawieniach.
+    pub const ALL: &'static [Self] = &[Self::Unicode, Self::GraficznySvg, Self::Wylaczony];
+
+    /// Zwraca przetłumaczoną etykietę trybu matematyki.
+    pub fn etykieta(self, t: &crate::i18n::Teksty) -> &'static str {
+        match self {
+            Self::Wylaczony => t.matematyka_wylaczony,
+            Self::Unicode => t.matematyka_unicode,
+            Self::GraficznySvg => t.matematyka_svg,
+        }
+    }
+}
+
+impl fmt::Display for TrybMatematyki {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wylaczony => f.write_str("Wyłączone"),
+            Self::Unicode => f.write_str("Unicode (lekki)"),
+            Self::GraficznySvg => f.write_str("Graficzny LaTeX (SVG)"),
+        }
+    }
+}
+
 /// Trwałe ustawienia aplikacji zapisywane w folderze konfiguracji systemu.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ustawienia {
@@ -130,6 +163,8 @@ pub struct Ustawienia {
     #[serde(default)]
     pub sortowanie: Sortowanie,
     #[serde(default)]
+    pub tryb_matematyki: TrybMatematyki,
+    #[serde(default)]
     pub auto_zapis: bool,
     #[serde(default)]
     pub wlasny_katalog_notatek: Option<String>,
@@ -146,6 +181,7 @@ impl Default for Ustawienia {
             jezyk: crate::i18n::Jezyk::default(),
             format_zapisu: FormatZapisu::default(),
             sortowanie: Sortowanie::default(),
+            tryb_matematyki: TrybMatematyki::default(),
             auto_zapis: false,
             wlasny_katalog_notatek: None,
         }
@@ -198,6 +234,7 @@ mod tests {
         assert_eq!(wczytane.jezyk, domyslne.jezyk);
         assert_eq!(wczytane.format_zapisu, FormatZapisu::Json);
         assert_eq!(wczytane.sortowanie, Sortowanie::OstatnioZmieniane);
+        assert_eq!(wczytane.tryb_matematyki, TrybMatematyki::Unicode);
         assert!(!wczytane.auto_zapis);
         assert_eq!(wczytane.wlasny_katalog_notatek, None);
     }
@@ -219,6 +256,7 @@ mod tests {
             jezyk: crate::i18n::Jezyk::default(),
             format_zapisu: FormatZapisu::Markdown,
             sortowanie: Sortowanie::Alfabetycznie,
+            tryb_matematyki: TrybMatematyki::GraficznySvg,
             auto_zapis: true,
             wlasny_katalog_notatek: Some("/tmp/moje-notatki".to_string()),
         };

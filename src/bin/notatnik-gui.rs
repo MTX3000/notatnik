@@ -3,14 +3,16 @@
 use iced::theme::Palette;
 use iced::widget::{
     Column, Id, button, center, column, container, markdown, mouse_area, opaque, operation,
-    pick_list, row, rule, scrollable, slider, space, stack, text, text_editor, text_input, toggler,
+    pick_list, row, rule, scrollable, slider, space, stack, svg, text, text_editor, text_input,
+    toggler,
 };
 use iced::{
     Background, Border, Center, Color, Element, Font, Length, Shadow, Size, Subscription, Task,
     Theme, Vector, font, keyboard, window,
 };
-use notatnik::config::{FormatZapisu, MOTYW_WLASNY, Sortowanie, Ustawienia};
+use notatnik::config::{FormatZapisu, MOTYW_WLASNY, Sortowanie, TrybMatematyki, Ustawienia};
 use notatnik::i18n::{Jezyk, Teksty};
+use notatnik::math::{BlokPodgladu, ElementWiersza};
 use std::mem;
 use std::time::Duration;
 
@@ -106,6 +108,44 @@ enum Akcja {
     Nowa,
 }
 
+/// Tryb pracy prawego panelu edytora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrybWidoku {
+    Edycja,
+    Podzielony,
+    Podglad,
+}
+
+impl TrybWidoku {
+    fn nastepny(self) -> Self {
+        match self {
+            Self::Edycja => Self::Podzielony,
+            Self::Podzielony => Self::Podglad,
+            Self::Podglad => Self::Edycja,
+        }
+    }
+}
+
+/// Element wyrenderowanego podglądu Markdown (z obsługą wzorów SVG i Unicode).
+enum ElementPodgladu {
+    Markdown(Vec<markdown::Item>),
+    WzorBlokowySvg {
+        handle: svg::Handle,
+        szerokosc: f32,
+        wysokosc: f32,
+    },
+    WierszMieszany(Vec<FragmentWierszaGui>),
+}
+
+enum FragmentWierszaGui {
+    Tekst(String),
+    Svg {
+        handle: svg::Handle,
+        szerokosc: f32,
+        wysokosc: f32,
+    },
+}
+
 /// Aktywne okno modalne wyświetlane nad głównym interfejsem.
 enum OknoDialogowe {
     Brak,
@@ -127,8 +167,8 @@ struct NotatnikApp {
     tagi: String,
     data_zapisu: String,
     przypieta: bool,
-    tryb_podgladu: bool,
-    podglad_markdown: Vec<markdown::Item>,
+    tryb_widoku: TrybWidoku,
+    podglad: Vec<ElementPodgladu>,
     tresc: text_editor::Content,
     zmieniona: bool,
     komunikat: String,
@@ -139,6 +179,12 @@ struct NotatnikApp {
 impl Default for NotatnikApp {
     fn default() -> Self {
         let _ = notatnik::przygotuj_katalog();
+        let ustawienia = Ustawienia::wczytaj();
+        let tryb_widoku = if ustawienia.format_zapisu == FormatZapisu::Markdown {
+            TrybWidoku::Podzielony
+        } else {
+            TrybWidoku::Edycja
+        };
         let mut aplikacja = Self {
             notatki: Vec::new(),
             szukaj: String::new(),
@@ -151,13 +197,13 @@ impl Default for NotatnikApp {
             tagi: String::new(),
             data_zapisu: String::new(),
             przypieta: false,
-            tryb_podgladu: false,
-            podglad_markdown: Vec::new(),
+            tryb_widoku,
+            podglad: Vec::new(),
             tresc: text_editor::Content::new(),
             zmieniona: false,
             komunikat: String::new(),
             dialog: OknoDialogowe::Brak,
-            ustawienia: Ustawienia::wczytaj(),
+            ustawienia,
         };
         aplikacja.odswiez_notatki();
         aplikacja
@@ -177,7 +223,8 @@ enum Message {
     ZmienionoTagi(String),
     EdycjaTresci(text_editor::Action),
     PrzelaczPrzypiecie,
-    PrzelaczPodglad,
+    UstawTrybWidoku(TrybWidoku),
+    PrzelaczTrybWidoku,
     KliknietoLinkMarkdown(markdown::Uri),
     Zapisz,
     AutoZapisTick,
@@ -196,6 +243,7 @@ enum Message {
     OtworzPotwierdzenieKonwersji,
     PotwierdzKonwersje,
     ZmienionoSortowanie(Sortowanie),
+    ZmienionoTrybMatematyki(TrybMatematyki),
     PrzelaczAutoZapis(bool),
     WybierzFolderNotatek,
     DomyslnyFolderNotatek,
@@ -240,7 +288,71 @@ impl NotatnikApp {
 
     fn odswiez_podglad_markdown(&mut self) {
         let tekst = self.tresc.text();
-        self.podglad_markdown = markdown::parse(&tekst).collect();
+        if tekst.trim().is_empty() {
+            self.podglad.clear();
+            return;
+        }
+
+        let rozmiar = f32::from(self.ustawienia.rozmiar_czcionki);
+        self.podglad = match self.ustawienia.tryb_matematyki {
+            TrybMatematyki::Wylaczony => {
+                let przygotowany = przygotuj_markdown_do_podgladu(&tekst);
+                vec![ElementPodgladu::Markdown(
+                    markdown::parse(&przygotowany).collect(),
+                )]
+            }
+            TrybMatematyki::Unicode => {
+                let z_unicode = notatnik::math::przetworz_markdown_unicode(&tekst);
+                let przygotowany = przygotuj_markdown_do_podgladu(&z_unicode);
+                vec![ElementPodgladu::Markdown(
+                    markdown::parse(&przygotowany).collect(),
+                )]
+            }
+            TrybMatematyki::GraficznySvg => notatnik::math::podziel_na_bloki(&tekst)
+                .into_iter()
+                .map(|blok| match blok {
+                    BlokPodgladu::Markdown(md) => {
+                        let przygotowany = przygotuj_markdown_do_podgladu(&md);
+                        ElementPodgladu::Markdown(markdown::parse(&przygotowany).collect())
+                    }
+                    BlokPodgladu::WzorBlokowy(wzor) => {
+                        match notatnik::math::renderuj_svg(&wzor, true, rozmiar * 1.15) {
+                            Ok(render) => ElementPodgladu::WzorBlokowySvg {
+                                handle: svg::Handle::from_memory(render.bajty),
+                                szerokosc: render.szerokosc_px,
+                                wysokosc: render.wysokosc_px,
+                            },
+                            Err(_) => {
+                                let fallback =
+                                    format!("> **{}**", notatnik::math::latex_na_unicode(&wzor));
+                                ElementPodgladu::Markdown(markdown::parse(&fallback).collect())
+                            }
+                        }
+                    }
+                    BlokPodgladu::WierszZWzorami(elementy) => {
+                        let fragmenty = elementy
+                            .into_iter()
+                            .map(|el| match el {
+                                ElementWiersza::Tekst(s) => FragmentWierszaGui::Tekst(s),
+                                ElementWiersza::Wzor(w) => {
+                                    match notatnik::math::renderuj_svg(&w, false, rozmiar) {
+                                        Ok(render) => FragmentWierszaGui::Svg {
+                                            handle: svg::Handle::from_memory(render.bajty),
+                                            szerokosc: render.szerokosc_px,
+                                            wysokosc: render.wysokosc_px,
+                                        },
+                                        Err(_) => FragmentWierszaGui::Tekst(
+                                            notatnik::math::latex_na_unicode(&w),
+                                        ),
+                                    }
+                                }
+                            })
+                            .collect();
+                        ElementPodgladu::WierszMieszany(fragmenty)
+                    }
+                })
+                .collect(),
+        };
     }
 
     fn wyczysc_edytor(&mut self) {
@@ -250,8 +362,10 @@ impl NotatnikApp {
         self.tagi.clear();
         self.data_zapisu.clear();
         self.przypieta = false;
-        self.tryb_podgladu = false;
-        self.podglad_markdown.clear();
+        if self.tryb_widoku == TrybWidoku::Podglad {
+            self.tryb_widoku = TrybWidoku::Edycja;
+        }
+        self.podglad.clear();
         self.tresc = text_editor::Content::new();
         self.zmieniona = false;
     }
@@ -279,10 +393,10 @@ impl NotatnikApp {
                 self.data_zapisu = notatka.data_zapisu;
                 self.przypieta = notatka.przypieta;
                 self.tresc = text_editor::Content::with_text(&notatka.tresc);
-                if self.tryb_podgladu {
+                if self.tryb_widoku != TrybWidoku::Edycja {
                     self.odswiez_podglad_markdown();
                 } else {
-                    self.podglad_markdown.clear();
+                    self.podglad.clear();
                 }
                 self.zmieniona = false;
                 self.komunikat.clear();
@@ -418,10 +532,14 @@ impl NotatnikApp {
                 self.zmieniona = true;
             }
             Message::EdycjaTresci(action) => {
-                if action.is_edit() {
+                let byla_edycja = action.is_edit();
+                if byla_edycja {
                     self.zmieniona = true;
                 }
                 self.tresc.perform(action);
+                if byla_edycja && self.tryb_widoku != TrybWidoku::Edycja {
+                    self.odswiez_podglad_markdown();
+                }
             }
             Message::PrzelaczPrzypiecie => {
                 if !self.dialog_otwarty() {
@@ -433,10 +551,18 @@ impl NotatnikApp {
                     }
                 }
             }
-            Message::PrzelaczPodglad => {
+            Message::UstawTrybWidoku(tryb) => {
                 if !self.dialog_otwarty() {
-                    self.tryb_podgladu = !self.tryb_podgladu;
-                    if self.tryb_podgladu {
+                    self.tryb_widoku = tryb;
+                    if self.tryb_widoku != TrybWidoku::Edycja {
+                        self.odswiez_podglad_markdown();
+                    }
+                }
+            }
+            Message::PrzelaczTrybWidoku => {
+                if !self.dialog_otwarty() {
+                    self.tryb_widoku = self.tryb_widoku.nastepny();
+                    if self.tryb_widoku != TrybWidoku::Edycja {
                         self.odswiez_podglad_markdown();
                     }
                 }
@@ -517,6 +643,9 @@ impl NotatnikApp {
             Message::ZmienionoRozmiarCzcionki(rozmiar) => {
                 self.ustawienia.rozmiar_czcionki = rozmiar;
                 let _ = self.ustawienia.zapisz();
+                if self.tryb_widoku != TrybWidoku::Edycja {
+                    self.odswiez_podglad_markdown();
+                }
             }
             Message::ZmienionoTloHex(hex) => {
                 self.ustawienia.tlo_hex = hex;
@@ -533,6 +662,10 @@ impl NotatnikApp {
             Message::ZmienionoFormatZapisu(format) => {
                 self.ustawienia.format_zapisu = format;
                 let _ = self.ustawienia.zapisz();
+                if format == FormatZapisu::Markdown && self.tryb_widoku == TrybWidoku::Edycja {
+                    self.tryb_widoku = TrybWidoku::Podzielony;
+                    self.odswiez_podglad_markdown();
+                }
             }
             Message::OtworzPotwierdzenieKonwersji => {
                 self.dialog = OknoDialogowe::PotwierdzKonwersje;
@@ -560,6 +693,13 @@ impl NotatnikApp {
                 self.ustawienia.sortowanie = sortowanie;
                 let _ = self.ustawienia.zapisz();
                 notatnik::sortuj_notatki(&mut self.notatki, self.ustawienia.sortowanie);
+            }
+            Message::ZmienionoTrybMatematyki(tryb) => {
+                self.ustawienia.tryb_matematyki = tryb;
+                let _ = self.ustawienia.zapisz();
+                if self.tryb_widoku != TrybWidoku::Edycja {
+                    self.odswiez_podglad_markdown();
+                }
             }
             Message::PrzelaczAutoZapis(wlaczony) => {
                 self.ustawienia.auto_zapis = wlaczony;
@@ -602,6 +742,9 @@ impl NotatnikApp {
                 let _ = self.ustawienia.zapisz();
                 let _ = notatnik::przygotuj_katalog();
                 self.odswiez_notatki();
+                if self.tryb_widoku != TrybWidoku::Edycja {
+                    self.odswiez_podglad_markdown();
+                }
                 self.komunikat.clear();
             }
             Message::ZamknijDialog => {
@@ -826,17 +969,40 @@ impl NotatnikApp {
         .padding([6, 10])
         .on_press(Message::PrzelaczPrzypiecie);
 
-        let przycisk_podgladu = button(
-            text(if self.tryb_podgladu {
-                t.edycja
-            } else {
-                t.podglad
-            })
-            .size(13),
+        let przelacznik_trybu = container(
+            row![
+                button(text(t.edycja).size(12))
+                    .style(styl_przelacznika(self.tryb_widoku == TrybWidoku::Edycja))
+                    .padding([5, 10])
+                    .on_press(Message::UstawTrybWidoku(TrybWidoku::Edycja)),
+                button(text(t.podzielony).size(12))
+                    .style(styl_przelacznika(
+                        self.tryb_widoku == TrybWidoku::Podzielony
+                    ))
+                    .padding([5, 10])
+                    .on_press(Message::UstawTrybWidoku(TrybWidoku::Podzielony)),
+                button(text(t.podglad).size(12))
+                    .style(styl_przelacznika(self.tryb_widoku == TrybWidoku::Podglad))
+                    .padding([5, 10])
+                    .on_press(Message::UstawTrybWidoku(TrybWidoku::Podglad)),
+            ]
+            .spacing(2),
         )
-        .style(styl_przelacznika(self.tryb_podgladu))
-        .padding([6, 10])
-        .on_press(Message::PrzelaczPodglad);
+        .padding(2)
+        .style(|theme: &Theme| {
+            let paleta = theme.extended_palette();
+            container::Style {
+                background: Some(Background::Color(z_alfa(
+                    paleta.background.strong.color,
+                    0.25,
+                ))),
+                border: Border {
+                    radius: 12.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }
+        });
 
         let przycisk_usun = self.aktywna.as_ref().map(|_| {
             button(text(t.usun).size(13))
@@ -863,7 +1029,7 @@ impl NotatnikApp {
             .push(wskaznik)
             .push(przycisk_ustawienia)
             .push(przycisk_przypiecia)
-            .push(przycisk_podgladu)
+            .push(przelacznik_trybu)
             .push(przycisk_usun)
             .push(
                 button(text(t.zapisz).size(13))
@@ -888,10 +1054,18 @@ impl NotatnikApp {
             })
             .collect();
 
+        let format_aktywny = self
+            .format_aktywnej
+            .unwrap_or(self.ustawienia.format_zapisu);
         let stopka_data = if self.data_zapisu.is_empty() {
-            t.niezapisana.to_string()
+            format!("{}  ·  .{}", t.niezapisana, format_aktywny.rozszerzenie())
         } else {
-            format!("{} {}", t.etykieta_zapisano, self.data_zapisu)
+            format!(
+                "{} {}  ·  .{}",
+                t.etykieta_zapisano,
+                self.data_zapisu,
+                format_aktywny.rozszerzenie()
+            )
         };
         let tekst = self.tresc.text();
         let slowa = tekst.split_whitespace().count();
@@ -902,17 +1076,69 @@ impl NotatnikApp {
             t.znaki
         );
 
-        let glowna_tresc: Element<'_, Message> = if self.tryb_podgladu {
-            let rozmiar = f32::from(self.ustawienia.rozmiar_czcionki);
-            let podglad_element: Element<'_, Message> = if self.podglad_markdown.is_empty() {
+        let rozmiar = f32::from(self.ustawienia.rozmiar_czcionki);
+        let buduj_edytor = || {
+            container(
+                text_editor(&self.tresc)
+                    .placeholder(t.tresc_placeholder)
+                    .on_action(Message::EdycjaTresci)
+                    .size(rozmiar)
+                    .line_height(1.6_f32)
+                    .padding([14, 0])
+                    .height(Length::Fill)
+                    .style(styl_edytora_bez_ramki),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+        };
+        let buduj_podglad = || {
+            let podglad_element: Element<'_, Message> = if self.podglad.is_empty() {
                 text(t.tresc_placeholder)
                     .size(rozmiar)
                     .style(przygaszony)
                     .into()
             } else {
                 let ustawienia_md = markdown::Settings::with_text_size(rozmiar, self.theme());
-                markdown::view(&self.podglad_markdown, ustawienia_md)
-                    .map(Message::KliknietoLinkMarkdown)
+                let bloki = self.podglad.iter().map(|element| match element {
+                    ElementPodgladu::Markdown(items) => {
+                        markdown::view(items, ustawienia_md).map(Message::KliknietoLinkMarkdown)
+                    }
+                    ElementPodgladu::WzorBlokowySvg {
+                        handle,
+                        szerokosc,
+                        wysokosc,
+                    } => container(
+                        svg(handle.clone())
+                            .width(Length::Fixed(*szerokosc))
+                            .height(Length::Fixed(*wysokosc))
+                            .style(|theme: &Theme, _| svg::Style {
+                                color: Some(theme.palette().text),
+                            }),
+                    )
+                    .padding([8, 0])
+                    .center_x(Length::Fill)
+                    .into(),
+                    ElementPodgladu::WierszMieszany(fragmenty) => {
+                        let elementy = fragmenty.iter().map(|frag| match frag {
+                            FragmentWierszaGui::Tekst(s) => Element::from(text(s).size(rozmiar)),
+                            FragmentWierszaGui::Svg {
+                                handle,
+                                szerokosc,
+                                wysokosc,
+                            } => Element::from(
+                                svg(handle.clone())
+                                    .width(Length::Fixed(*szerokosc))
+                                    .height(Length::Fixed(*wysokosc))
+                                    .style(|theme: &Theme, _| svg::Style {
+                                        color: Some(theme.palette().text),
+                                    }),
+                            ),
+                        });
+                        row(elementy).spacing(4).align_y(Center).wrap().into()
+                    }
+                });
+
+                column(bloki).spacing(10).width(Length::Fill).into()
             };
 
             scrollable(
@@ -920,18 +1146,24 @@ impl NotatnikApp {
                     .padding([14, 0])
                     .width(Length::Fill),
             )
+            .width(Length::Fill)
             .height(Length::Fill)
-            .into()
-        } else {
-            text_editor(&self.tresc)
-                .placeholder(t.tresc_placeholder)
-                .on_action(Message::EdycjaTresci)
-                .size(f32::from(self.ustawienia.rozmiar_czcionki))
-                .line_height(1.6_f32)
-                .padding([14, 0])
+        };
+
+        let glowna_tresc: Element<'_, Message> = match self.tryb_widoku {
+            TrybWidoku::Edycja => buduj_edytor().into(),
+            TrybWidoku::Podglad => buduj_podglad().into(),
+            TrybWidoku::Podzielony => row![buduj_edytor(), rule::vertical(1), buduj_podglad()]
+                .spacing(18)
+                .width(Length::Fill)
                 .height(Length::Fill)
-                .style(styl_edytora_bez_ramki)
-                .into()
+                .into(),
+        };
+
+        let max_szerokosc = if self.tryb_widoku == TrybWidoku::Podzielony {
+            1280
+        } else {
+            780
         };
 
         let obszar_pisania = container(
@@ -959,7 +1191,7 @@ impl NotatnikApp {
             ]
             .spacing(10),
         )
-        .max_width(780)
+        .max_width(max_szerokosc)
         .width(Length::Fill)
         .height(Length::Fill);
 
@@ -1147,6 +1379,18 @@ impl NotatnikApp {
         }))
         .spacing(8);
 
+        let opcje_matematyki = row(TrybMatematyki::ALL.iter().map(|&tryb| {
+            let aktywny = self.ustawienia.tryb_matematyki == tryb;
+            button(text(tryb.etykieta(t)).size(12))
+                .padding([6, 12])
+                .style(styl_chip(aktywny))
+                .on_press(Message::ZmienionoTrybMatematyki(tryb))
+                .into()
+        }))
+        .spacing(8)
+        .wrap()
+        .vertical_spacing(6);
+
         let aktywna_sciezka = notatnik::katalog_notatek().display().to_string();
 
         let tresc_ustawien = column![
@@ -1208,6 +1452,7 @@ impl NotatnikApp {
             .spacing(6),
         )
         .push(column![text(t.sortowanie_etykieta).size(14), opcje_sortowania].spacing(6))
+        .push(column![text(t.matematyka_etykieta).size(14), opcje_matematyki].spacing(6))
         .push(
             toggler(self.ustawienia.auto_zapis)
                 .label(t.auto_zapis_etykieta)
@@ -1298,6 +1543,7 @@ fn skrot_klawiszowy(klawisz: &keyboard::Key, modyfikatory: keyboard::Modifiers) 
             "n" => Some(Message::NowaNotatka),
             "b" => Some(Message::PrzelaczListe),
             "f" => Some(Message::FokusujSzukanie),
+            "p" => Some(Message::PrzelaczTrybWidoku),
             "," => Some(Message::OtworzUstawienia),
             _ => None,
         },
@@ -1530,6 +1776,54 @@ fn styl_edytora_bez_ramki(theme: &Theme, status: text_editor::Status) -> text_ed
     }
 }
 
+/// Przygotowuje tekst Markdown pod podgląd: pojedynczy Enter poza blokami kodu
+/// zamieniany jest na twarde łamanie linii (dwie spacje na końcu wiersza),
+/// aby wiersze zachowywały układ z edytora.
+fn przygotuj_markdown_do_podgladu(tekst: &str) -> String {
+    let linie: Vec<&str> = tekst.lines().collect();
+    let mut wynik = String::with_capacity(tekst.len() + linie.len() * 2);
+    let mut w_bloku_kodu = false;
+
+    for (i, linia) in linie.iter().enumerate() {
+        let przycieta = linia.trim_start();
+        if przycieta.starts_with("```") || przycieta.starts_with("~~~") {
+            w_bloku_kodu = !w_bloku_kodu;
+        }
+
+        wynik.push_str(linia);
+
+        if let Some(nastepna) = linie.get(i + 1) {
+            let nastepna_niepusta = !nastepna.trim().is_empty();
+            let biezaca_niepusta = !linia.trim().is_empty();
+            let juz_twardy_koniec = linia.ends_with("  ") || linia.ends_with('\\');
+
+            if !w_bloku_kodu
+                && biezaca_niepusta
+                && nastepna_niepusta
+                && !juz_twardy_koniec
+                && !czy_naglowek_md(przycieta)
+                && !czy_linia_pozioma_md(linia.trim())
+            {
+                wynik.push_str("  ");
+            }
+            wynik.push('\n');
+        }
+    }
+
+    wynik
+}
+
+fn czy_naglowek_md(przycieta: &str) -> bool {
+    let kratki = przycieta.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&kratki)
+        && matches!(przycieta.as_bytes().get(kratki), Some(b' ' | b'\t') | None)
+}
+
+fn czy_linia_pozioma_md(przycieta: &str) -> bool {
+    let znaki: Vec<char> = przycieta.chars().filter(|c| !c.is_whitespace()).collect();
+    znaki.len() >= 3 && matches!(znaki[0], '-' | '*' | '_') && znaki.iter().all(|&c| c == znaki[0])
+}
+
 /// Nakłada okno dialogowe na przyciemnionym tle i blokuje kliknięcia pod spodem.
 fn modal<'a, Message>(
     base: impl Into<Element<'a, Message>>,
@@ -1558,4 +1852,33 @@ where
         )
     ]
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lamanie_pojedynczych_linii_md() {
+        let wejscie = "Linia 1\nLinia 2";
+        assert_eq!(
+            przygotuj_markdown_do_podgladu(wejscie),
+            "Linia 1  \nLinia 2"
+        );
+    }
+
+    #[test]
+    fn test_pusta_linia_akapitu_i_naglowki() {
+        let wejscie = "# Tytuł\nPierwsza\n\nDruga";
+        assert_eq!(
+            przygotuj_markdown_do_podgladu(wejscie),
+            "# Tytuł\nPierwsza\n\nDruga"
+        );
+    }
+
+    #[test]
+    fn test_blok_kodu_bez_modyfikacji() {
+        let wejscie = "```rust\nlet a = 1;\nlet b = 2;\n```";
+        assert_eq!(przygotuj_markdown_do_podgladu(wejscie), wejscie);
+    }
 }
