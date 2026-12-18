@@ -1,6 +1,109 @@
+use chrono::Local;
 use notatnik::config::{FormatZapisu, Ustawienia};
 use notatnik::i18n::Jezyk;
 use std::{env, io, process};
+
+const ZMIENNA_HASLA: &str = "NOTATNIK_PASSWORD";
+
+enum ZrodloCli {
+    Pliki,
+    Sejf(notatnik::vault::OtwartySejf),
+}
+
+impl ZrodloCli {
+    fn wczytaj_wszystkie(&self, ustawienia: &Ustawienia) -> Vec<notatnik::Notatka> {
+        let mut notatki = match self {
+            Self::Pliki => notatnik::wczytaj_wszystkie_notatki(),
+            Self::Sejf(sejf) => sejf.zawartosc.notatki.clone(),
+        };
+        notatnik::sortuj_notatki(&mut notatki, ustawienia.sortowanie);
+        notatki
+    }
+
+    fn wczytaj(&self, tytul: &str) -> io::Result<notatnik::Notatka> {
+        match self {
+            Self::Pliki => notatnik::Notatka::wczytaj(tytul),
+            Self::Sejf(sejf) => sejf.pobierz_notatke(tytul).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Nie znaleziono notatki: {tytul}"),
+                )
+            }),
+        }
+    }
+
+    fn zapisz(&mut self, notatka: &mut notatnik::Notatka, format: FormatZapisu) -> io::Result<()> {
+        match self {
+            Self::Pliki => notatka.zapisz_w_formacie(format),
+            Self::Sejf(sejf) => {
+                let zapisana = sejf.zapisz_notatke(notatka.clone(), Some(&notatka.tytul))?;
+                *notatka = zapisana;
+                Ok(())
+            }
+        }
+    }
+
+    fn usun(&mut self, tytul: &str, ustawienia: &Ustawienia) -> io::Result<()> {
+        match self {
+            Self::Pliki => {
+                if ustawienia.kosz_wlaczony
+                    && let Ok(notatka) = notatnik::Notatka::wczytaj(tytul)
+                {
+                    notatnik::trash::przenies_do_kosza_na_dysku(
+                        &notatnik::katalog_notatek(),
+                        notatka,
+                    )?;
+                }
+                notatnik::usun_notatke(tytul)
+            }
+            Self::Sejf(sejf) => {
+                sejf.usun_notatke(tytul, ustawienia.kosz_wlaczony)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn odblokuj_sejf_cli(
+    ustawienia: &Ustawienia,
+    jezyk: Jezyk,
+) -> Result<notatnik::vault::OtwartySejf, String> {
+    let sciezka = notatnik::vault::sciezka_sejfu();
+    if !sciezka.is_file() {
+        return Err(match jezyk {
+            Jezyk::Polski => format!("Brak pliku sejfu: {}", sciezka.display()),
+            Jezyk::Angielski => format!("Vault file not found: {}", sciezka.display()),
+        });
+    }
+
+    if ustawienia.zapamietaj_klucz_w_peku
+        && let Some(haslo) = notatnik::vault::pobierz_haslo_z_peku(&sciezka)
+        && let Ok(sejf) = notatnik::vault::otworz_sejf(&sciezka, &haslo)
+    {
+        return Ok(sejf);
+    }
+
+    if let Ok(haslo) = env::var(ZMIENNA_HASLA)
+        && !haslo.is_empty()
+    {
+        return notatnik::vault::otworz_sejf(&sciezka, &haslo).map_err(|e| e.to_string());
+    }
+
+    let zacheta = match jezyk {
+        Jezyk::Polski => "Hasło do sejfu (vault.ntk): ",
+        Jezyk::Angielski => "Vault master password (vault.ntk): ",
+    };
+    let haslo = rpassword::prompt_password(zacheta).map_err(|e| e.to_string())?;
+    notatnik::vault::otworz_sejf(&sciezka, &haslo).map_err(|e| e.to_string())
+}
+
+fn otworz_zrodlo_cli(ustawienia: &Ustawienia, jezyk: Jezyk) -> Result<ZrodloCli, String> {
+    if notatnik::vault::czy_sejf_aktywny(ustawienia) {
+        Ok(ZrodloCli::Sejf(odblokuj_sejf_cli(ustawienia, jezyk)?))
+    } else {
+        Ok(ZrodloCli::Pliki)
+    }
+}
 
 fn parsuj_tagi(tekst: &str) -> Vec<String> {
     tekst
@@ -72,7 +175,13 @@ fn wypisz_pomoc(jezyk: Jezyk) {
             println!("  notatnik add <tytul> <tresc> [--tags a,b] [--format json|md|txt] [--pin]");
             println!("  notatnik pin <tytul>                  Przypina lub odpina notatkę");
             println!("  notatnik convert <json|md|txt>        Obsługuje formaty json, md i txt");
-            println!("  Polskie aliasy: lista, czytaj, dodaj, usun, przypnij, konwertuj, sciezka");
+            println!(
+                "  notatnik backup                       Tworzy kopię zapasową (ZIP lub sejf)"
+            );
+            println!("  notatnik backups                      Wyświetla listę zapisanych kopii");
+            println!(
+                "  Polskie aliasy: lista, czytaj, dodaj, usun, przypnij, konwertuj, kopia, kopie, sciezka"
+            );
             println!(
                 "  Własny folder danych (tryb przenośny): ustaw zmienną {}.",
                 notatnik::ZMIENNA_KATALOGU
@@ -85,7 +194,13 @@ fn wypisz_pomoc(jezyk: Jezyk) {
             );
             println!("  notatnik pin <title>                  Pins or unpins a note");
             println!("  notatnik convert <json|md|txt>        Supports json, md, and txt formats");
-            println!("  Polish aliases: lista, czytaj, dodaj, usun, przypnij, konwertuj, sciezka");
+            println!(
+                "  notatnik backup                       Creates a backup archive or vault copy"
+            );
+            println!("  notatnik backups                      Lists available backups");
+            println!(
+                "  Polish aliases: lista, czytaj, dodaj, usun, przypnij, konwertuj, kopia, kopie, sciezka"
+            );
             println!(
                 "  Custom data folder (portable mode): set the {} environment variable.",
                 notatnik::ZMIENNA_KATALOGU
@@ -126,12 +241,6 @@ fn wydziel_jezyk(raw_args: &[String], domyslny: Jezyk) -> Result<(Jezyk, Vec<Str
     }
 
     Ok((jezyk, pozostale))
-}
-
-fn wczytaj_i_posortuj_notatki(ustawienia: &Ustawienia) -> Vec<notatnik::Notatka> {
-    let mut notatki = notatnik::wczytaj_wszystkie_notatki();
-    notatnik::sortuj_notatki(&mut notatki, ustawienia.sortowanie);
-    notatki
 }
 
 fn komunikat_zmiany_przypiecia(tytul: &str, przypieta: bool, jezyk: Jezyk) -> String {
@@ -180,6 +289,18 @@ fn obsluz_argumenty(args: &[String], ustawienia: &Ustawienia, jezyk: Jezyk) -> i
                     println!("Notatki:     {}", notatnik::katalog_notatek().display());
                     println!("Ustawienia:  {}", notatnik::sciezka_ustawien().display());
                     println!(
+                        "Kopie:       {}",
+                        notatnik::backup::katalog_backupu(ustawienia).display()
+                    );
+                    println!(
+                        "Sejf:        {}",
+                        if notatnik::vault::czy_sejf_aktywny(ustawienia) {
+                            "włączony (vault.ntk)"
+                        } else {
+                            "wyłączony"
+                        }
+                    );
+                    println!(
                         "Format:      {}",
                         etykieta_formatu(ustawienia.format_zapisu, jezyk)
                     );
@@ -189,11 +310,68 @@ fn obsluz_argumenty(args: &[String], ustawienia: &Ustawienia, jezyk: Jezyk) -> i
                     println!("Notes:       {}", notatnik::katalog_notatek().display());
                     println!("Settings:    {}", notatnik::sciezka_ustawien().display());
                     println!(
+                        "Backups:     {}",
+                        notatnik::backup::katalog_backupu(ustawienia).display()
+                    );
+                    println!(
+                        "Vault:       {}",
+                        if notatnik::vault::czy_sejf_aktywny(ustawienia) {
+                            "enabled (vault.ntk)"
+                        } else {
+                            "disabled"
+                        }
+                    );
+                    println!(
                         "Format:      {}",
                         etykieta_formatu(ustawienia.format_zapisu, jezyk)
                     );
                     println!("Language:    {} ({})", jezyk, jezyk.kod());
                 }
+            }
+            0
+        }
+        "backup" | "kopia" => {
+            let kat_notatek = notatnik::katalog_notatek();
+            let kat_kopii = notatnik::backup::katalog_backupu(ustawienia);
+            match notatnik::backup::utworz_kopie(
+                &kat_notatek,
+                &kat_kopii,
+                ustawienia.max_wersji_backupu,
+            ) {
+                Ok(info) => {
+                    let mut zaktualizowane = ustawienia.clone();
+                    zaktualizowane.ostatni_backup_ts = Some(Local::now().timestamp());
+                    let _ = zaktualizowane.zapisz();
+                    println!("{} {}", t.backup_utworzono, info.sciezka.display());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{}: {e}", t.backup_blad);
+                    1
+                }
+            }
+        }
+        "backups" | "kopie" => {
+            let kat_kopii = notatnik::backup::katalog_backupu(ustawienia);
+            let lista = notatnik::backup::lista_kopii(&kat_kopii);
+            if lista.is_empty() {
+                println!("{}", t.backup_brak);
+                return 0;
+            }
+            for (idx, kopia) in lista.iter().enumerate() {
+                let typ = if kopia.zaszyfrowana {
+                    t.backup_typ_sejf
+                } else {
+                    t.backup_typ_zip
+                };
+                println!(
+                    "{}. {} [{}] ({} B, {})",
+                    idx + 1,
+                    kopia.nazwa,
+                    typ,
+                    kopia.rozmiar_bajtow,
+                    kopia.data_etykieta
+                );
             }
             0
         }
@@ -226,7 +404,14 @@ fn obsluz_argumenty(args: &[String], ustawienia: &Ustawienia, jezyk: Jezyk) -> i
                 }
             }
 
-            let wszystkie = wczytaj_i_posortuj_notatki(ustawienia);
+            let zrodlo = match otworz_zrodlo_cli(ustawienia, jezyk) {
+                Ok(z) => z,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            let wszystkie = zrodlo.wczytaj_wszystkie(ustawienia);
             let wybrane = match tag_filtr.as_deref() {
                 Some(tag) => notatnik::filtruj_po_tagu(&wszystkie, tag),
                 None => wszystkie,
@@ -258,7 +443,14 @@ fn obsluz_argumenty(args: &[String], ustawienia: &Ustawienia, jezyk: Jezyk) -> i
                 return 1;
             }
             let tytul = &args[1];
-            match notatnik::Notatka::wczytaj(tytul) {
+            let zrodlo = match otworz_zrodlo_cli(ustawienia, jezyk) {
+                Ok(z) => z,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            match zrodlo.wczytaj(tytul) {
                 Ok(notatka) => {
                     wypisz_notatke(&notatka, jezyk, ustawienia.format_zapisu);
                     0
@@ -367,11 +559,18 @@ fn obsluz_argumenty(args: &[String], ustawienia: &Ustawienia, jezyk: Jezyk) -> i
 
             let tresc = pozycyjne.pop().unwrap();
             let tytul = pozycyjne.pop().unwrap();
+            let mut zrodlo = match otworz_zrodlo_cli(ustawienia, jezyk) {
+                Ok(z) => z,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
             let mut notatka = notatnik::Notatka::nowa(tytul, tresc, tagi);
             notatka.przypieta = przypieta;
             let format = wybrany_format.unwrap_or(ustawienia.format_zapisu);
 
-            match notatka.zapisz_w_formacie(format) {
+            match zrodlo.zapisz(&mut notatka, format) {
                 Ok(_) => {
                     println!(
                         "{} '{}' ({})",
@@ -397,7 +596,14 @@ fn obsluz_argumenty(args: &[String], ustawienia: &Ustawienia, jezyk: Jezyk) -> i
                 return 1;
             }
             let tytul = &args[1];
-            match notatnik::usun_notatke(tytul) {
+            let mut zrodlo = match otworz_zrodlo_cli(ustawienia, jezyk) {
+                Ok(z) => z,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            match zrodlo.usun(tytul, ustawienia) {
                 Ok(_) => {
                     println!("{} '{tytul}'.", t.usunieto_prefix);
                     0
@@ -418,11 +624,18 @@ fn obsluz_argumenty(args: &[String], ustawienia: &Ustawienia, jezyk: Jezyk) -> i
                 return 1;
             }
             let tytul = &args[1];
-            match notatnik::Notatka::wczytaj(tytul) {
+            let mut zrodlo = match otworz_zrodlo_cli(ustawienia, jezyk) {
+                Ok(z) => z,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            match zrodlo.wczytaj(tytul) {
                 Ok(mut notatka) => {
                     let format = notatka.format.unwrap_or(ustawienia.format_zapisu);
                     notatka.przypieta = !notatka.przypieta;
-                    match notatka.zapisz_w_formacie(format) {
+                    match zrodlo.zapisz(&mut notatka, format) {
                         Ok(_) => {
                             println!(
                                 "{}",
@@ -468,6 +681,10 @@ fn obsluz_argumenty(args: &[String], ustawienia: &Ustawienia, jezyk: Jezyk) -> i
                 eprintln!("{blad}");
                 return 1;
             };
+            if notatnik::vault::czy_sejf_aktywny(ustawienia) {
+                println!("{}", t.sejf_status_wlaczony);
+                return 0;
+            }
             match notatnik::konwertuj_notatki(docelowy) {
                 Ok(ile) => {
                     println!(
@@ -618,6 +835,13 @@ fn wyswietl_menu(jezyk: Jezyk) {
 
 fn uruchom_menu(ustawienia: &Ustawienia, jezyk: Jezyk) {
     let t = jezyk.teksty();
+    let mut zrodlo = match otworz_zrodlo_cli(ustawienia, jezyk) {
+        Ok(z) => z,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
+        }
+    };
 
     loop {
         wyswietl_menu(jezyk);
@@ -648,19 +872,19 @@ fn uruchom_menu(ustawienia: &Ustawienia, jezyk: Jezyk) {
                 let tresc = wczytaj_wiele_lini(prompt_tresc);
                 let tagi = parsuj_tagi(&tagi_tekst);
                 let mut notatka = notatnik::Notatka::nowa(nazwa, tresc, tagi);
-                match notatka.zapisz_w_formacie(ustawienia.format_zapisu) {
+                match zrodlo.zapisz(&mut notatka, ustawienia.format_zapisu) {
                     Ok(_) => println!("{}!", t.zapisano),
                     Err(e) => eprintln!("{}: {e}", t.blad_zapisu),
                 }
             }
             "2" => {
-                let notatki = wczytaj_i_posortuj_notatki(ustawienia);
+                let notatki = zrodlo.wczytaj_wszystkie(ustawienia);
                 if wyswietl_liste_notatek(&notatki, jezyk, ustawienia.format_zapisu) {
                     czekaj_enter(jezyk);
                 }
             }
             "3" => {
-                let notatki = wczytaj_i_posortuj_notatki(ustawienia);
+                let notatki = zrodlo.wczytaj_wszystkie(ustawienia);
                 let Some(wybrana) = wybierz_notatke(&notatki, jezyk, ustawienia.format_zapisu)
                 else {
                     continue;
@@ -669,23 +893,24 @@ fn uruchom_menu(ustawienia: &Ustawienia, jezyk: Jezyk) {
                 czekaj_enter(jezyk);
             }
             "4" => {
-                let notatki = wczytaj_i_posortuj_notatki(ustawienia);
+                let notatki = zrodlo.wczytaj_wszystkie(ustawienia);
                 let Some(wybrana) = wybierz_notatke(&notatki, jezyk, ustawienia.format_zapisu)
                 else {
                     continue;
                 };
+                let tytul_wybranej = wybrana.tytul.clone();
                 let pytanie = match jezyk {
-                    Jezyk::Polski => format!("Czy na pewno usunąć '{}'? (t/n):", wybrana.tytul),
+                    Jezyk::Polski => format!("Czy na pewno usunąć '{}'? (t/n):", tytul_wybranej),
                     Jezyk::Angielski => {
                         format!(
                             "Are you sure you want to delete '{}'? (y/n):",
-                            wybrana.tytul
+                            tytul_wybranej
                         )
                     }
                 };
                 let potwierdzenie = wczytaj_linie(&pytanie);
                 if czy_potwierdzenie(&potwierdzenie) {
-                    match notatnik::usun_notatke(&wybrana.tytul) {
+                    match zrodlo.usun(&tytul_wybranej, ustawienia) {
                         Ok(_) => println!("{}!", t.usunieto_prefix),
                         Err(e) => eprintln!("{}: {e}", t.blad_usuwania),
                     }
@@ -695,7 +920,7 @@ fn uruchom_menu(ustawienia: &Ustawienia, jezyk: Jezyk) {
                 czekaj_enter(jezyk);
             }
             "5" => {
-                let wszystkie = wczytaj_i_posortuj_notatki(ustawienia);
+                let wszystkie = zrodlo.wczytaj_wszystkie(ustawienia);
                 let tagi = notatnik::zbierz_tagi(&wszystkie);
                 if tagi.is_empty() {
                     let msg = match jezyk {
@@ -729,7 +954,7 @@ fn uruchom_menu(ustawienia: &Ustawienia, jezyk: Jezyk) {
                 czekaj_enter(jezyk);
             }
             "6" => {
-                let notatki = wczytaj_i_posortuj_notatki(ustawienia);
+                let notatki = zrodlo.wczytaj_wszystkie(ustawienia);
                 let Some(wybrana) = wybierz_notatke(&notatki, jezyk, ustawienia.format_zapisu)
                 else {
                     continue;
@@ -737,7 +962,7 @@ fn uruchom_menu(ustawienia: &Ustawienia, jezyk: Jezyk) {
                 let mut notatka = wybrana.clone();
                 let format = notatka.format.unwrap_or(ustawienia.format_zapisu);
                 notatka.przypieta = !notatka.przypieta;
-                match notatka.zapisz_w_formacie(format) {
+                match zrodlo.zapisz(&mut notatka, format) {
                     Ok(_) => println!(
                         "{}",
                         komunikat_zmiany_przypiecia(&notatka.tytul, notatka.przypieta, jezyk)
@@ -747,6 +972,11 @@ fn uruchom_menu(ustawienia: &Ustawienia, jezyk: Jezyk) {
                 czekaj_enter(jezyk);
             }
             "7" => {
+                if matches!(zrodlo, ZrodloCli::Sejf(_)) {
+                    println!("{}", t.sejf_status_wlaczony);
+                    czekaj_enter(jezyk);
+                    continue;
+                }
                 match jezyk {
                     Jezyk::Polski => {
                         println!("Wybierz docelowy format (Enter, aby anulować):");
@@ -1043,5 +1273,86 @@ mod tests {
             obsluz_argumenty(&svec(&["nieznana"]), &ustawienia, Jezyk::Polski),
             1
         );
+    }
+
+    #[test]
+    fn test_cli_sejf_i_backup() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _guard = CliDirGuard::nowy("sejf-backup");
+        notatnik::przygotuj_katalog().unwrap();
+
+        let prev_pw = env::var_os(ZMIENNA_HASLA);
+        // SAFETY: serializowane pod ENV_LOCK.
+        unsafe {
+            env::set_var(ZMIENNA_HASLA, "TajneHaslo123");
+        }
+
+        let zawartosc = notatnik::vault::ZawartoscSejfu {
+            wersja: 1,
+            notatki: vec![notatnik::Notatka::nowa(
+                "Start".into(),
+                "Początek".into(),
+                vec![],
+            )],
+            kosz: Vec::new(),
+        };
+        notatnik::vault::utworz_sejf(
+            &notatnik::vault::sciezka_sejfu(),
+            "TajneHaslo123",
+            zawartosc,
+        )
+        .unwrap();
+
+        let ustawienia = Ustawienia {
+            szyfrowanie_wlaczone: true,
+            kosz_wlaczony: true,
+            ..Ustawienia::default()
+        };
+
+        assert_eq!(
+            obsluz_argumenty(
+                &svec(&["add", "Druga", "Treść z sejfu", "--tags", "sec"]),
+                &ustawienia,
+                Jezyk::Polski
+            ),
+            0
+        );
+        assert_eq!(
+            obsluz_argumenty(&svec(&["list"]), &ustawienia, Jezyk::Polski),
+            0
+        );
+        assert_eq!(
+            obsluz_argumenty(&svec(&["read", "Druga"]), &ustawienia, Jezyk::Polski),
+            0
+        );
+        assert_eq!(
+            obsluz_argumenty(&svec(&["backup"]), &ustawienia, Jezyk::Polski),
+            0
+        );
+        assert_eq!(
+            obsluz_argumenty(&svec(&["backups"]), &ustawienia, Jezyk::Polski),
+            0
+        );
+        let kopie = notatnik::backup::lista_kopii(&notatnik::backup::katalog_backupu(&ustawienia));
+        assert_eq!(kopie.len(), 1);
+        assert!(kopie[0].zaszyfrowana);
+
+        assert_eq!(
+            obsluz_argumenty(&svec(&["delete", "Druga"]), &ustawienia, Jezyk::Polski),
+            0
+        );
+        let otwarty =
+            notatnik::vault::otworz_sejf(&notatnik::vault::sciezka_sejfu(), "TajneHaslo123")
+                .unwrap();
+        assert_eq!(otwarty.zawartosc.notatki.len(), 1);
+        assert_eq!(otwarty.zawartosc.kosz.len(), 1);
+
+        // SAFETY: serializowane pod ENV_LOCK.
+        unsafe {
+            match prev_pw {
+                Some(v) => env::set_var(ZMIENNA_HASLA, v),
+                None => env::remove_var(ZMIENNA_HASLA),
+            }
+        }
     }
 }

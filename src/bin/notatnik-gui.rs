@@ -1,19 +1,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use chrono::Local;
 use iced::theme::Palette;
 use iced::widget::{
-    Column, Id, button, center, column, container, markdown, mouse_area, opaque, operation,
-    pick_list, row, rule, scrollable, slider, space, stack, svg, text, text_editor, text_input,
-    toggler,
+    Column, Id, button, center, checkbox, column, container, markdown, mouse_area, opaque,
+    operation, pick_list, row, rule, scrollable, slider, space, stack, svg, text, text_editor,
+    text_input, toggler,
 };
 use iced::{
-    Background, Border, Center, Color, Element, Font, Length, Shadow, Size, Subscription, Task,
-    Theme, Vector, font, keyboard, window,
+    Background, Border, Center, Color, Element, Font, Length, Padding, Shadow, Size, Subscription,
+    Task, Theme, Vector, font, keyboard, window,
 };
-use notatnik::config::{FormatZapisu, MOTYW_WLASNY, Sortowanie, TrybMatematyki, Ustawienia};
+use notatnik::backup::{self, InformacjaKopia};
+use notatnik::config::{
+    FormatZapisu, InterwalBackupu, MOTYW_WLASNY, Sortowanie, TrybMatematyki, TrybWidoku, Ustawienia,
+};
+use notatnik::export;
 use notatnik::i18n::{Jezyk, Teksty};
+use notatnik::markdown_ext::{self, BlokDokumentu, LiniaZadania};
 use notatnik::math::{BlokPodgladu, ElementWiersza};
+use notatnik::trash::{self, WpisKosza};
+use notatnik::vault::{self, OtwartySejf, ZawartoscSejfu};
 use std::mem;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 const POGRUBIONY: Font = Font {
@@ -44,6 +54,7 @@ fn ustawienia_okna() -> window::Settings {
         min_size: Some(Size::new(780.0, 500.0)),
         position: window::Position::Centered,
         icon: ikona_okna(),
+        exit_on_close_request: false,
         ..window::Settings::default()
     };
     // Identyfikator zgodny z nazwą pliku notatnik.desktop (grupowanie okien, ikona w docku).
@@ -106,27 +117,24 @@ fn jako_theme(ustawienia: &Ustawienia) -> Theme {
 enum Akcja {
     Wybierz(String),
     Nowa,
+    NowaZTytulem(String),
+    ZamknijOkno(window::Id),
 }
 
-/// Tryb pracy prawego panelu edytora.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrybWidoku {
-    Edycja,
-    Podzielony,
-    Podglad,
+#[derive(Debug, Clone, Copy)]
+enum AkcjaEdytora {
+    Wciecie,
+    Odwciecie,
+    Kursywa,
+    Cytat,
 }
 
-impl TrybWidoku {
-    fn nastepny(self) -> Self {
-        match self {
-            Self::Edycja => Self::Podzielony,
-            Self::Podzielony => Self::Podglad,
-            Self::Podglad => Self::Edycja,
-        }
-    }
+enum TrescZadania {
+    Markdown(Vec<markdown::Item>),
+    Mieszana(Vec<FragmentWierszaGui>),
 }
 
-/// Element wyrenderowanego podglądu Markdown (z obsługą wzorów SVG i Unicode).
+/// Element wyrenderowanego podglądu Markdown (z obsługą wzorów SVG, Unicode i zadań).
 enum ElementPodgladu {
     Markdown(Vec<markdown::Item>),
     WzorBlokowySvg {
@@ -135,6 +143,12 @@ enum ElementPodgladu {
         wysokosc: f32,
     },
     WierszMieszany(Vec<FragmentWierszaGui>),
+    Zadanie {
+        indeks_linii: usize,
+        wciecie: usize,
+        zaznaczone: bool,
+        tresc: TrescZadania,
+    },
 }
 
 enum FragmentWierszaGui {
@@ -153,6 +167,12 @@ enum OknoDialogowe {
     NiezapisaneZmiany(Akcja),
     Ustawienia,
     PotwierdzKonwersje,
+    WlaczSzyfrowanie,
+    UsunJawnePoSzyfrowaniu(usize),
+    ZmienHasloSejfu,
+    WylaczSzyfrowanie,
+    Kosz,
+    PrzywrocKopie,
 }
 
 struct NotatnikApp {
@@ -174,23 +194,55 @@ struct NotatnikApp {
     komunikat: String,
     dialog: OknoDialogowe,
     ustawienia: Ustawienia,
+    sejf: Option<OtwartySejf>,
+    zablokowany: bool,
+    haslo_input: String,
+    haslo_nowe_input: String,
+    haslo_powtorz_input: String,
+    zapamietaj_haslo_input: bool,
+    blad_dialogu: String,
+    zmieniono_od_backupu: bool,
+    kopie_do_przywrocenia: Vec<InformacjaKopia>,
+    wpisy_kosza: Vec<WpisKosza>,
 }
 
 impl Default for NotatnikApp {
     fn default() -> Self {
         let _ = notatnik::przygotuj_katalog();
-        let ustawienia = Ustawienia::wczytaj();
-        let tryb_widoku = if ustawienia.format_zapisu == FormatZapisu::Markdown {
-            TrybWidoku::Podzielony
-        } else {
-            TrybWidoku::Edycja
-        };
+        let mut ustawienia = Ustawienia::wczytaj();
+        let pokaz_liste = ustawienia.pokaz_liste;
+        let tryb_widoku = ustawienia.tryb_widoku.unwrap_or_else(|| {
+            if ustawienia.format_zapisu == FormatZapisu::Markdown {
+                TrybWidoku::Podzielony
+            } else {
+                TrybWidoku::Edycja
+            }
+        });
+
+        let mut sejf = None;
+        let mut zablokowany = false;
+        let sciezka_sejfu = vault::sciezka_sejfu();
+        if sciezka_sejfu.is_file() {
+            if ustawienia.zapamietaj_klucz_w_peku
+                && let Some(haslo) = vault::pobierz_haslo_z_peku(&sciezka_sejfu)
+                && let Ok(otwarty) = vault::otworz_sejf(&sciezka_sejfu, &haslo)
+            {
+                sejf = Some(otwarty);
+            } else {
+                zablokowany = true;
+            }
+        } else if ustawienia.szyfrowanie_wlaczone {
+            ustawienia.szyfrowanie_wlaczone = false;
+            let _ = ustawienia.zapisz();
+        }
+
+        let zapamietaj_haslo_input = ustawienia.zapamietaj_klucz_w_peku;
         let mut aplikacja = Self {
             notatki: Vec::new(),
             szukaj: String::new(),
             szukaj_id: Id::unique(),
             filtr_tag: None,
-            pokaz_liste: true,
+            pokaz_liste,
             aktywna: None,
             format_aktywnej: None,
             tytul: String::new(),
@@ -204,8 +256,21 @@ impl Default for NotatnikApp {
             komunikat: String::new(),
             dialog: OknoDialogowe::Brak,
             ustawienia,
+            sejf,
+            zablokowany,
+            haslo_input: String::new(),
+            haslo_nowe_input: String::new(),
+            haslo_powtorz_input: String::new(),
+            zapamietaj_haslo_input,
+            blad_dialogu: String::new(),
+            zmieniono_od_backupu: false,
+            kopie_do_przywrocenia: Vec::new(),
+            wpisy_kosza: Vec::new(),
         };
-        aplikacja.odswiez_notatki();
+
+        if !aplikacja.zablokowany {
+            aplikacja.inicjalizuj_sesje_po_odblokowaniu();
+        }
         aplikacja
     }
 }
@@ -222,12 +287,16 @@ enum Message {
     ZmienionoTytul(String),
     ZmienionoTagi(String),
     EdycjaTresci(text_editor::Action),
+    SkrotEdytora(AkcjaEdytora),
     PrzelaczPrzypiecie,
     UstawTrybWidoku(TrybWidoku),
     PrzelaczTrybWidoku,
     KliknietoLinkMarkdown(markdown::Uri),
+    PrzelaczZadanie(usize),
     Zapisz,
     AutoZapisTick,
+    AutoBackupTick,
+    ZadanieZamknieciaOkna(window::Id),
     OtworzPotwierdzenieUsuniecia,
     PotwierdzUsuniecie,
     OdrzucZmiany,
@@ -249,6 +318,34 @@ enum Message {
     DomyslnyFolderNotatek,
     ResetujUstawienia,
     ZamknijDialog,
+    ZmienionoHaslo(String),
+    ZmienionoNoweHaslo(String),
+    ZmienionoPowtorzHaslo(String),
+    PrzelaczZapamietajHaslo(bool),
+    OdblokujSejf,
+    ZablokujSejf,
+    OtworzWlaczSzyfrowanie,
+    PotwierdzWlaczSzyfrowanie,
+    ZostawJawnePoSzyfrowaniu,
+    UsunJawnePoSzyfrowaniu,
+    OtworzZmienHasloSejfu,
+    PotwierdzZmienHasloSejfu,
+    UsunHasloZPeku,
+    OtworzWylaczSzyfrowanie,
+    PotwierdzWylaczSzyfrowanie,
+    PrzelaczKosz(bool),
+    OtworzKosz,
+    PrzywrocZKosza(String),
+    OproznijKosz,
+    PrzelaczAutoBackup(bool),
+    ZmienionoInterwalBackupu(InterwalBackupu),
+    ZmienionoMaxWersjiBackupu(u16),
+    WybierzFolderBackupu,
+    DomyslnyFolderBackupu,
+    UtworzKopieTeraz,
+    OtworzPrzywrocKopie,
+    PrzywrocKopieWybrana(PathBuf),
+    EksportujHtml,
 }
 
 impl NotatnikApp {
@@ -272,47 +369,145 @@ impl NotatnikApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let klawiatura = keyboard::listen().filter_map(|zdarzenie| match zdarzenie {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => skrot_klawiszowy(&key, modifiers),
-            _ => None,
-        });
+        let mut subskrypcje = vec![window::close_requests().map(Message::ZadanieZamknieciaOkna)];
 
-        if self.ustawienia.auto_zapis {
-            let auto_zapis =
-                iced::time::every(Duration::from_secs(2)).map(|_| Message::AutoZapisTick);
-            Subscription::batch([klawiatura, auto_zapis])
-        } else {
-            klawiatura
+        if !self.zablokowany {
+            subskrypcje.push(keyboard::listen().filter_map(|zdarzenie| match zdarzenie {
+                keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                    skrot_klawiszowy(&key, modifiers)
+                }
+                _ => None,
+            }));
+
+            if self.ustawienia.auto_zapis {
+                subskrypcje.push(
+                    iced::time::every(Duration::from_secs(2)).map(|_| Message::AutoZapisTick),
+                );
+            }
+            if self.ustawienia.auto_backup {
+                subskrypcje.push(
+                    iced::time::every(Duration::from_secs(60)).map(|_| Message::AutoBackupTick),
+                );
+            }
+        }
+
+        Subscription::batch(subskrypcje)
+    }
+
+    fn wyczysc_pola_hasel(&mut self) {
+        self.haslo_input.clear();
+        self.haslo_nowe_input.clear();
+        self.haslo_powtorz_input.clear();
+        self.blad_dialogu.clear();
+    }
+
+    fn inicjalizuj_sesje_po_odblokowaniu(&mut self) {
+        if let Some(sejf) = &mut self.sejf {
+            let _ = sejf.wyczysc_stary_kosz();
+        } else if self.ustawienia.kosz_wlaczony {
+            let _ = trash::wyczysc_przeterminowane_na_dysku(&notatnik::katalog_notatek());
+        }
+
+        self.odswiez_notatki();
+        if let Some(ostatnia) = self.ustawienia.ostatnia_notatka.clone() {
+            if self.notatki.iter().any(|n| n.tytul == ostatnia) {
+                self.wczytaj_do_edytora_wewn(ostatnia, false);
+            } else {
+                self.ustawienia.ostatnia_notatka = None;
+                let _ = self.ustawienia.zapisz();
+            }
+        }
+
+        if let Some(najnowsza) = backup::najnowsza_modyfikacja_notatek(&notatnik::katalog_notatek())
+            && self
+                .ustawienia
+                .ostatni_backup_ts
+                .is_none_or(|ostatni| najnowsza > ostatni)
+        {
+            self.zmieniono_od_backupu = true;
+        }
+        self.sprawdz_auto_backup();
+    }
+
+    fn sprawdz_auto_backup(&mut self) {
+        let teraz = Local::now().timestamp();
+        if !backup::czy_wymagany_auto_backup(&self.ustawienia, teraz, self.zmieniono_od_backupu) {
+            return;
+        }
+        let kat_notatek = notatnik::katalog_notatek();
+        let kat_kopii = backup::katalog_backupu(&self.ustawienia);
+        if backup::utworz_kopie(&kat_notatek, &kat_kopii, self.ustawienia.max_wersji_backupu)
+            .is_ok()
+        {
+            self.ustawienia.ostatni_backup_ts = Some(teraz);
+            self.zmieniono_od_backupu = false;
+            let _ = self.ustawienia.zapisz();
         }
     }
 
-    fn odswiez_podglad_markdown(&mut self) {
-        let tekst = self.tresc.text();
-        if tekst.trim().is_empty() {
-            self.podglad.clear();
-            return;
+    fn wczytaj_wpisy_kosza(&self) -> Vec<WpisKosza> {
+        if let Some(sejf) = &self.sejf {
+            sejf.zawartosc.kosz.clone()
+        } else {
+            trash::wczytaj_kosz_z_dysku(&notatnik::katalog_notatek())
+        }
+    }
+
+    fn zapisz_sesje(&mut self) {
+        self.ustawienia.ostatnia_notatka = self.aktywna.clone();
+        self.ustawienia.pokaz_liste = self.pokaz_liste;
+        self.ustawienia.tryb_widoku = Some(self.tryb_widoku);
+        let _ = self.ustawienia.zapisz();
+    }
+
+    fn svg_z_elementow(
+        &self,
+        elementy: Vec<ElementWiersza>,
+        rozmiar: f32,
+    ) -> Vec<FragmentWierszaGui> {
+        elementy
+            .into_iter()
+            .map(|el| match el {
+                ElementWiersza::Tekst(s) => FragmentWierszaGui::Tekst(s),
+                ElementWiersza::Wzor(w) => match notatnik::math::renderuj_svg(&w, false, rozmiar) {
+                    Ok(render) => FragmentWierszaGui::Svg {
+                        handle: svg::Handle::from_memory(render.bajty),
+                        szerokosc: render.szerokosc_px,
+                        wysokosc: render.wysokosc_px,
+                    },
+                    Err(_) => FragmentWierszaGui::Tekst(notatnik::math::latex_na_unicode(&w)),
+                },
+            })
+            .collect()
+    }
+
+    fn renderuj_fragment_md(&self, fragment: &str, rozmiar: f32) -> Vec<ElementPodgladu> {
+        if fragment.trim().is_empty() {
+            return Vec::new();
         }
 
-        let rozmiar = f32::from(self.ustawienia.rozmiar_czcionki);
-        self.podglad = match self.ustawienia.tryb_matematyki {
+        match self.ustawienia.tryb_matematyki {
             TrybMatematyki::Wylaczony => {
-                let przygotowany = przygotuj_markdown_do_podgladu(&tekst);
+                let z_linkami = markdown_ext::przetworz_linki(fragment);
+                let przygotowany = przygotuj_markdown_do_podgladu(&z_linkami);
                 vec![ElementPodgladu::Markdown(
                     markdown::parse(&przygotowany).collect(),
                 )]
             }
             TrybMatematyki::Unicode => {
-                let z_unicode = notatnik::math::przetworz_markdown_unicode(&tekst);
-                let przygotowany = przygotuj_markdown_do_podgladu(&z_unicode);
+                let z_unicode = notatnik::math::przetworz_markdown_unicode(fragment);
+                let z_linkami = markdown_ext::przetworz_linki(&z_unicode);
+                let przygotowany = przygotuj_markdown_do_podgladu(&z_linkami);
                 vec![ElementPodgladu::Markdown(
                     markdown::parse(&przygotowany).collect(),
                 )]
             }
-            TrybMatematyki::GraficznySvg => notatnik::math::podziel_na_bloki(&tekst)
+            TrybMatematyki::GraficznySvg => notatnik::math::podziel_na_bloki(fragment)
                 .into_iter()
                 .map(|blok| match blok {
                     BlokPodgladu::Markdown(md) => {
-                        let przygotowany = przygotuj_markdown_do_podgladu(&md);
+                        let z_linkami = markdown_ext::przetworz_linki(&md);
+                        let przygotowany = przygotuj_markdown_do_podgladu(&z_linkami);
                         ElementPodgladu::Markdown(markdown::parse(&przygotowany).collect())
                     }
                     BlokPodgladu::WzorBlokowy(wzor) => {
@@ -330,29 +525,62 @@ impl NotatnikApp {
                         }
                     }
                     BlokPodgladu::WierszZWzorami(elementy) => {
-                        let fragmenty = elementy
-                            .into_iter()
-                            .map(|el| match el {
-                                ElementWiersza::Tekst(s) => FragmentWierszaGui::Tekst(s),
-                                ElementWiersza::Wzor(w) => {
-                                    match notatnik::math::renderuj_svg(&w, false, rozmiar) {
-                                        Ok(render) => FragmentWierszaGui::Svg {
-                                            handle: svg::Handle::from_memory(render.bajty),
-                                            szerokosc: render.szerokosc_px,
-                                            wysokosc: render.wysokosc_px,
-                                        },
-                                        Err(_) => FragmentWierszaGui::Tekst(
-                                            notatnik::math::latex_na_unicode(&w),
-                                        ),
-                                    }
-                                }
-                            })
-                            .collect();
-                        ElementPodgladu::WierszMieszany(fragmenty)
+                        ElementPodgladu::WierszMieszany(self.svg_z_elementow(elementy, rozmiar))
                     }
                 })
                 .collect(),
+        }
+    }
+
+    fn buduj_zadanie_podgladu(&self, zadanie: LiniaZadania, rozmiar: f32) -> ElementPodgladu {
+        let tresc = if self.ustawienia.tryb_matematyki == TrybMatematyki::GraficznySvg {
+            let bloki = notatnik::math::podziel_na_bloki(&zadanie.tresc);
+            if bloki.len() == 1
+                && let Some(BlokPodgladu::WierszZWzorami(elementy)) = bloki.into_iter().next()
+            {
+                TrescZadania::Mieszana(self.svg_z_elementow(elementy, rozmiar))
+            } else {
+                let z_linkami = markdown_ext::przetworz_linki(&zadanie.tresc);
+                TrescZadania::Markdown(markdown::parse(&z_linkami).collect())
+            }
+        } else {
+            let po_matematyce = if self.ustawienia.tryb_matematyki == TrybMatematyki::Unicode {
+                notatnik::math::przetworz_markdown_unicode(&zadanie.tresc)
+            } else {
+                zadanie.tresc
+            };
+            let z_linkami = markdown_ext::przetworz_linki(&po_matematyce);
+            TrescZadania::Markdown(markdown::parse(&z_linkami).collect())
         };
+
+        ElementPodgladu::Zadanie {
+            indeks_linii: zadanie.indeks_linii,
+            wciecie: zadanie.wciecie,
+            zaznaczone: zadanie.zaznaczone,
+            tresc,
+        }
+    }
+
+    fn odswiez_podglad_markdown(&mut self) {
+        let tekst = self.tresc.text();
+        if tekst.trim().is_empty() {
+            self.podglad.clear();
+            return;
+        }
+
+        let rozmiar = f32::from(self.ustawienia.rozmiar_czcionki);
+        let mut elementy = Vec::new();
+        for blok in markdown_ext::podziel_na_zadania_i_tekst(&tekst) {
+            match blok {
+                BlokDokumentu::Tekst(fragment) => {
+                    elementy.extend(self.renderuj_fragment_md(&fragment, rozmiar));
+                }
+                BlokDokumentu::Zadanie(zadanie) => {
+                    elementy.push(self.buduj_zadanie_podgladu(zadanie, rozmiar));
+                }
+            }
+        }
+        self.podglad = elementy;
     }
 
     fn wyczysc_edytor(&mut self) {
@@ -370,9 +598,13 @@ impl NotatnikApp {
         self.zmieniona = false;
     }
 
-    /// Wczytuje listę z dysku i sortuje zgodnie z ustawieniami (przypięte zawsze u góry).
+    /// Wczytuje listę (z sejfu lub dysku) i sortuje zgodnie z ustawieniami (przypięte zawsze u góry).
     fn odswiez_notatki(&mut self) {
-        self.notatki = notatnik::wczytaj_wszystkie_notatki();
+        self.notatki = if let Some(sejf) = &self.sejf {
+            sejf.zawartosc.notatki.clone()
+        } else {
+            notatnik::wczytaj_wszystkie_notatki()
+        };
         notatnik::sortuj_notatki(&mut self.notatki, self.ustawienia.sortowanie);
 
         if let Some(tag) = &self.filtr_tag
@@ -383,8 +615,23 @@ impl NotatnikApp {
     }
 
     fn wczytaj_do_edytora(&mut self, nazwa: String) {
+        self.wczytaj_do_edytora_wewn(nazwa, true);
+    }
+
+    fn wczytaj_do_edytora_wewn(&mut self, nazwa: String, czy_zapisac_sesje: bool) {
         let t = self.teksty();
-        match notatnik::Notatka::wczytaj(&nazwa) {
+        let wynik = if let Some(sejf) = &self.sejf {
+            sejf.pobierz_notatke(&nazwa).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("Nie znaleziono notatki: {nazwa}"),
+                )
+            })
+        } else {
+            notatnik::Notatka::wczytaj(&nazwa)
+        };
+
+        match wynik {
             Ok(notatka) => {
                 self.aktywna = Some(nazwa);
                 self.format_aktywnej = notatka.format;
@@ -400,6 +647,9 @@ impl NotatnikApp {
                 }
                 self.zmieniona = false;
                 self.komunikat.clear();
+                if czy_zapisac_sesje {
+                    self.zapisz_sesje();
+                }
             }
             Err(e) => {
                 self.komunikat = format!("{}: {e}", t.blad_odczytu);
@@ -407,22 +657,44 @@ impl NotatnikApp {
         }
     }
 
-    fn wykonaj(&mut self, akcja: Akcja) {
+    fn wykonaj(&mut self, akcja: Akcja) -> Task<Message> {
         match akcja {
-            Akcja::Wybierz(nazwa) => self.wczytaj_do_edytora(nazwa),
+            Akcja::Wybierz(nazwa) => {
+                self.wczytaj_do_edytora(nazwa);
+                Task::none()
+            }
             Akcja::Nowa => {
                 self.wyczysc_edytor();
                 self.komunikat.clear();
+                self.zapisz_sesje();
+                Task::none()
             }
+            Akcja::NowaZTytulem(tytul) => {
+                self.wyczysc_edytor();
+                self.tytul = tytul;
+                self.zmieniona = true;
+                self.komunikat = self.teksty().nowy_szkic_z_linku.to_string();
+                if self.tryb_widoku == TrybWidoku::Podglad {
+                    self.tryb_widoku = if self.ustawienia.format_zapisu == FormatZapisu::Markdown {
+                        TrybWidoku::Podzielony
+                    } else {
+                        TrybWidoku::Edycja
+                    };
+                }
+                self.zapisz_sesje();
+                Task::none()
+            }
+            Akcja::ZamknijOkno(id) => window::close(id),
         }
     }
 
     /// Wykonuje akcję od razu albo — przy niezapisanych zmianach — pyta użytkownika.
-    fn z_potwierdzeniem(&mut self, akcja: Akcja) {
+    fn z_potwierdzeniem(&mut self, akcja: Akcja) -> Task<Message> {
         if self.zmieniona {
             self.dialog = OknoDialogowe::NiezapisaneZmiany(akcja);
+            Task::none()
         } else {
-            self.wykonaj(akcja);
+            self.wykonaj(akcja)
         }
     }
 
@@ -460,23 +732,37 @@ impl NotatnikApp {
         notatka.przypieta = self.przypieta;
         notatka.format = self.format_aktywnej;
 
-        if let Err(e) = notatka.zapisz_w_formacie(self.ustawienia.format_zapisu) {
-            self.komunikat = format!("{}: {e}", t.blad_zapisu);
-            return false;
-        }
+        if let Some(sejf) = &mut self.sejf {
+            notatka.format = Some(self.ustawienia.format_zapisu);
+            match sejf.zapisz_notatke(notatka, poprzednia.as_deref()) {
+                Ok(zapisana) => notatka = zapisana,
+                Err(e) => {
+                    self.komunikat = format!("{}: {e}", t.blad_zapisu);
+                    return false;
+                }
+            }
+        } else {
+            if let Err(e) = notatka.zapisz_w_formacie(self.ustawienia.format_zapisu) {
+                self.komunikat = format!("{}: {e}", t.blad_zapisu);
+                return false;
+            }
 
-        // Zmiana tytułu istniejącej notatki = zmiana nazwy (usuwamy stary plik).
-        if let Some(stara) = poprzednia
-            && stara != tytul
-        {
-            let _ = notatnik::usun_notatke(&stara);
+            // Zmiana tytułu istniejącej notatki = zmiana nazwy (usuwamy stary plik).
+            if let Some(stara) = poprzednia
+                && stara != tytul
+            {
+                let _ = notatnik::usun_notatke(&stara);
+            }
         }
 
         self.aktywna = Some(tytul);
         self.format_aktywnej = notatka.format;
         self.data_zapisu = notatka.data_zapisu;
         self.zmieniona = false;
+        self.zmieniono_od_backupu = true;
         self.odswiez_notatki();
+        self.zapisz_sesje();
+        self.sprawdz_auto_backup();
         self.komunikat = t.zapisano.to_string();
         true
     }
@@ -490,7 +776,7 @@ impl NotatnikApp {
         match message {
             Message::WybierzNotatke(nazwa) => {
                 if self.aktywna.as_deref() != Some(nazwa.as_str()) {
-                    self.z_potwierdzeniem(Akcja::Wybierz(nazwa));
+                    return self.z_potwierdzeniem(Akcja::Wybierz(nazwa));
                 }
             }
             Message::OdswiezListe => {
@@ -500,11 +786,13 @@ impl NotatnikApp {
             Message::PrzelaczListe => {
                 if !self.dialog_otwarty() {
                     self.pokaz_liste = !self.pokaz_liste;
+                    self.zapisz_sesje();
                 }
             }
             Message::FokusujSzukanie => {
                 if !self.dialog_otwarty() {
                     self.pokaz_liste = true;
+                    self.zapisz_sesje();
                     return Task::batch([operation::focus(self.szukaj_id.clone())]);
                 }
             }
@@ -520,7 +808,7 @@ impl NotatnikApp {
             }
             Message::NowaNotatka => {
                 if !self.dialog_otwarty() {
-                    self.z_potwierdzeniem(Akcja::Nowa);
+                    return self.z_potwierdzeniem(Akcja::Nowa);
                 }
             }
             Message::ZmienionoTytul(nowy) => {
@@ -541,6 +829,47 @@ impl NotatnikApp {
                     self.odswiez_podglad_markdown();
                 }
             }
+            Message::SkrotEdytora(akcja) => {
+                use text_editor::{Action, Edit, Motion};
+                match akcja {
+                    AkcjaEdytora::Wciecie => self.tresc.perform(Action::Edit(Edit::Indent)),
+                    AkcjaEdytora::Odwciecie => self.tresc.perform(Action::Edit(Edit::Unindent)),
+                    AkcjaEdytora::Kursywa => {
+                        if let Some(zazn) = self.tresc.selection() {
+                            self.tresc
+                                .perform(Action::Edit(Edit::Paste(Arc::new(format!("*{zazn}*")))));
+                        } else {
+                            self.tresc
+                                .perform(Action::Edit(Edit::Paste(Arc::new("**".to_string()))));
+                            self.tresc.perform(Action::Move(Motion::Left));
+                        }
+                    }
+                    AkcjaEdytora::Cytat => {
+                        if let Some(zazn) = self.tresc.selection() {
+                            let cytowane: Vec<String> =
+                                zazn.lines().map(|linia| format!("> {linia}")).collect();
+                            let mut zamiana = if cytowane.is_empty() {
+                                "> ".to_string()
+                            } else {
+                                cytowane.join("\n")
+                            };
+                            if zazn.ends_with('\n') && !cytowane.is_empty() {
+                                zamiana.push('\n');
+                            }
+                            self.tresc
+                                .perform(Action::Edit(Edit::Paste(Arc::new(zamiana))));
+                        } else {
+                            self.tresc.perform(Action::Move(Motion::Home));
+                            self.tresc
+                                .perform(Action::Edit(Edit::Paste(Arc::new("> ".to_string()))));
+                        }
+                    }
+                }
+                self.zmieniona = true;
+                if self.tryb_widoku != TrybWidoku::Edycja {
+                    self.odswiez_podglad_markdown();
+                }
+            }
             Message::PrzelaczPrzypiecie => {
                 if !self.dialog_otwarty() {
                     self.przypieta = !self.przypieta;
@@ -557,6 +886,7 @@ impl NotatnikApp {
                     if self.tryb_widoku != TrybWidoku::Edycja {
                         self.odswiez_podglad_markdown();
                     }
+                    self.zapisz_sesje();
                 }
             }
             Message::PrzelaczTrybWidoku => {
@@ -565,10 +895,48 @@ impl NotatnikApp {
                     if self.tryb_widoku != TrybWidoku::Edycja {
                         self.odswiez_podglad_markdown();
                     }
+                    self.zapisz_sesje();
                 }
             }
             Message::KliknietoLinkMarkdown(uri) => {
-                self.komunikat = uri;
+                if let Some(cel) = markdown_ext::dekoduj_link_notatki(&uri) {
+                    let znaleziona = self
+                        .notatki
+                        .iter()
+                        .find(|n| n.tytul == cel)
+                        .or_else(|| {
+                            let cel_lower = cel.to_lowercase();
+                            self.notatki
+                                .iter()
+                                .find(|n| n.tytul.to_lowercase() == cel_lower)
+                        })
+                        .map(|n| n.tytul.clone());
+
+                    if let Some(docelowa) = znaleziona {
+                        if self.aktywna.as_deref() != Some(docelowa.as_str()) {
+                            return self.z_potwierdzeniem(Akcja::Wybierz(docelowa));
+                        }
+                    } else {
+                        return self.z_potwierdzeniem(Akcja::NowaZTytulem(cel));
+                    }
+                } else if markdown_ext::czy_bezpieczny_link_zewnetrzny(&uri) {
+                    if let Err(e) = open::that_detached(&uri) {
+                        self.komunikat = format!("{}: {e}", t.blad_otwierania_linku);
+                    }
+                } else {
+                    self.komunikat = uri;
+                }
+            }
+            Message::PrzelaczZadanie(indeks_linii) => {
+                if let Some(nowy_tekst) =
+                    markdown_ext::przelacz_zadanie_w_tekscie(&self.tresc.text(), indeks_linii)
+                {
+                    self.tresc = text_editor::Content::with_text(&nowy_tekst);
+                    self.zmieniona = true;
+                    if self.tryb_widoku != TrybWidoku::Edycja {
+                        self.odswiez_podglad_markdown();
+                    }
+                }
             }
             Message::Zapisz => {
                 if !self.dialog_otwarty() {
@@ -585,6 +953,16 @@ impl NotatnikApp {
                     self.komunikat = t.auto_zapisano.to_string();
                 }
             }
+            Message::AutoBackupTick => {
+                self.sprawdz_auto_backup();
+            }
+            Message::ZadanieZamknieciaOkna(id) => {
+                if self.zmieniona && !self.zablokowany {
+                    self.dialog = OknoDialogowe::NiezapisaneZmiany(Akcja::ZamknijOkno(id));
+                } else {
+                    return window::close(id);
+                }
+            }
             Message::OtworzPotwierdzenieUsuniecia => {
                 if self.aktywna.is_some() {
                     self.dialog = OknoDialogowe::PotwierdzUsuniecie;
@@ -595,11 +973,31 @@ impl NotatnikApp {
                 let Some(nazwa) = self.aktywna.take() else {
                     return Task::none();
                 };
-                match notatnik::usun_notatke(&nazwa) {
+                let do_kosza = self.ustawienia.kosz_wlaczony;
+                let wynik = if let Some(sejf) = &mut self.sejf {
+                    sejf.usun_notatke(&nazwa, do_kosza).map(|_| ())
+                } else {
+                    if do_kosza && let Ok(notatka) = notatnik::Notatka::wczytaj(&nazwa) {
+                        let _ = trash::przenies_do_kosza_na_dysku(
+                            &notatnik::katalog_notatek(),
+                            notatka,
+                        );
+                    }
+                    notatnik::usun_notatke(&nazwa)
+                };
+
+                match wynik {
                     Ok(_) => {
+                        self.zmieniono_od_backupu = true;
                         self.odswiez_notatki();
                         self.wyczysc_edytor();
-                        self.komunikat = format!("{} „{nazwa}”", t.usunieto_prefix);
+                        self.zapisz_sesje();
+                        self.sprawdz_auto_backup();
+                        self.komunikat = if do_kosza {
+                            format!("{} „{nazwa}”", t.kosz_przeniesiono)
+                        } else {
+                            format!("{} „{nazwa}”", t.usunieto_prefix)
+                        };
                     }
                     Err(e) => {
                         self.aktywna = Some(nazwa);
@@ -612,7 +1010,7 @@ impl NotatnikApp {
                     mem::replace(&mut self.dialog, OknoDialogowe::Brak)
                 {
                     self.zmieniona = false;
-                    self.wykonaj(akcja);
+                    return self.wykonaj(akcja);
                 }
             }
             Message::ZapiszIKontynuuj => {
@@ -620,13 +1018,20 @@ impl NotatnikApp {
                     mem::replace(&mut self.dialog, OknoDialogowe::Brak)
                     && self.zapisz_biezaca()
                 {
-                    self.wykonaj(akcja);
+                    return self.wykonaj(akcja);
                 }
             }
             Message::OtworzUstawienia => {
+                self.wyczysc_pola_hasel();
                 if matches!(
                     self.dialog,
-                    OknoDialogowe::Brak | OknoDialogowe::PotwierdzKonwersje
+                    OknoDialogowe::Brak
+                        | OknoDialogowe::PotwierdzKonwersje
+                        | OknoDialogowe::WlaczSzyfrowanie
+                        | OknoDialogowe::ZmienHasloSejfu
+                        | OknoDialogowe::WylaczSzyfrowanie
+                        | OknoDialogowe::Kosz
+                        | OknoDialogowe::PrzywrocKopie
                 ) {
                     self.dialog = OknoDialogowe::Ustawienia;
                 }
@@ -661,11 +1066,12 @@ impl NotatnikApp {
             }
             Message::ZmienionoFormatZapisu(format) => {
                 self.ustawienia.format_zapisu = format;
-                let _ = self.ustawienia.zapisz();
                 if format == FormatZapisu::Markdown && self.tryb_widoku == TrybWidoku::Edycja {
                     self.tryb_widoku = TrybWidoku::Podzielony;
+                    self.ustawienia.tryb_widoku = Some(self.tryb_widoku);
                     self.odswiez_podglad_markdown();
                 }
+                let _ = self.ustawienia.zapisz();
             }
             Message::OtworzPotwierdzenieKonwersji => {
                 self.dialog = OknoDialogowe::PotwierdzKonwersje;
@@ -723,22 +1129,58 @@ impl NotatnikApp {
                         self.aktywna = None;
                         self.format_aktywnej = None;
                     }
+                    let sciezka_sejfu = vault::sciezka_sejfu();
+                    if sciezka_sejfu.is_file() {
+                        self.sejf = None;
+                        self.zablokowany = true;
+                        self.ustawienia.szyfrowanie_wlaczone = true;
+                        self.wyczysc_edytor();
+                        self.notatki.clear();
+                    } else {
+                        self.sejf = None;
+                        self.zablokowany = false;
+                        self.ustawienia.szyfrowanie_wlaczone = false;
+                        self.odswiez_notatki();
+                    }
+                    self.zapisz_sesje();
                 }
             }
             Message::DomyslnyFolderNotatek => {
                 self.ustawienia.wlasny_katalog_notatek = None;
                 let _ = self.ustawienia.zapisz();
                 let _ = notatnik::przygotuj_katalog();
-                self.odswiez_notatki();
                 if !self.zmieniona {
                     self.wyczysc_edytor();
                 } else {
                     self.aktywna = None;
                     self.format_aktywnej = None;
                 }
+                let sciezka_sejfu = vault::sciezka_sejfu();
+                if sciezka_sejfu.is_file() {
+                    self.sejf = None;
+                    self.zablokowany = true;
+                    self.ustawienia.szyfrowanie_wlaczone = true;
+                    self.wyczysc_edytor();
+                    self.notatki.clear();
+                } else {
+                    self.sejf = None;
+                    self.zablokowany = false;
+                    self.ustawienia.szyfrowanie_wlaczone = false;
+                    self.odswiez_notatki();
+                }
+                self.zapisz_sesje();
             }
             Message::ResetujUstawienia => {
-                self.ustawienia = Ustawienia::default();
+                let zachowaj_sejf = self.sejf.is_some();
+                let zachowaj_pek = self.ustawienia.zapamietaj_klucz_w_peku;
+                self.ustawienia = Ustawienia {
+                    szyfrowanie_wlaczone: zachowaj_sejf,
+                    zapamietaj_klucz_w_peku: zachowaj_sejf && zachowaj_pek,
+                    ..Ustawienia::default()
+                };
+                self.pokaz_liste = self.ustawienia.pokaz_liste;
+                self.ustawienia.ostatnia_notatka = self.aktywna.clone();
+                self.ustawienia.tryb_widoku = Some(self.tryb_widoku);
                 let _ = self.ustawienia.zapisz();
                 let _ = notatnik::przygotuj_katalog();
                 self.odswiez_notatki();
@@ -748,7 +1190,405 @@ impl NotatnikApp {
                 self.komunikat.clear();
             }
             Message::ZamknijDialog => {
+                self.wyczysc_pola_hasel();
                 self.dialog = OknoDialogowe::Brak;
+            }
+            Message::ZmienionoHaslo(v) => {
+                self.haslo_input = v;
+                self.blad_dialogu.clear();
+            }
+            Message::ZmienionoNoweHaslo(v) => {
+                self.haslo_nowe_input = v;
+                self.blad_dialogu.clear();
+            }
+            Message::ZmienionoPowtorzHaslo(v) => {
+                self.haslo_powtorz_input = v;
+                self.blad_dialogu.clear();
+            }
+            Message::PrzelaczZapamietajHaslo(wlaczone) => {
+                self.zapamietaj_haslo_input = wlaczone;
+            }
+            Message::OdblokujSejf => {
+                let sciezka = vault::sciezka_sejfu();
+                match vault::otworz_sejf(&sciezka, &self.haslo_input) {
+                    Ok(otwarty) => {
+                        self.ustawienia.szyfrowanie_wlaczone = true;
+                        self.ustawienia.zapamietaj_klucz_w_peku = self.zapamietaj_haslo_input;
+                        if self.zapamietaj_haslo_input {
+                            let _ = vault::zapisz_haslo_w_peku(&sciezka, &self.haslo_input);
+                        } else {
+                            let _ = vault::usun_haslo_z_peku(&sciezka);
+                        }
+                        let _ = self.ustawienia.zapisz();
+                        self.sejf = Some(otwarty);
+                        self.zablokowany = false;
+                        self.wyczysc_pola_hasel();
+                        self.inicjalizuj_sesje_po_odblokowaniu();
+                    }
+                    Err(_) => {
+                        self.blad_dialogu = t.sejf_bledne_haslo.to_string();
+                    }
+                }
+            }
+            Message::ZablokujSejf => {
+                if self.sejf.is_some() {
+                    if self.zmieniona && !self.tytul.trim().is_empty() {
+                        let _ = self.zapisz_biezaca();
+                    }
+                    self.sejf = None;
+                    self.zablokowany = true;
+                    self.notatki.clear();
+                    self.wpisy_kosza.clear();
+                    self.wyczysc_edytor();
+                    self.dialog = OknoDialogowe::Brak;
+                    self.wyczysc_pola_hasel();
+                    self.zapamietaj_haslo_input = self.ustawienia.zapamietaj_klucz_w_peku;
+                }
+            }
+            Message::OtworzWlaczSzyfrowanie => {
+                self.wyczysc_pola_hasel();
+                self.zapamietaj_haslo_input = self.ustawienia.zapamietaj_klucz_w_peku;
+                self.dialog = OknoDialogowe::WlaczSzyfrowanie;
+            }
+            Message::PotwierdzWlaczSzyfrowanie => {
+                if self.haslo_input.chars().count() < 4 {
+                    self.blad_dialogu = t.sejf_haslo_za_krotkie.to_string();
+                    return Task::none();
+                }
+                if self.haslo_input != self.haslo_powtorz_input {
+                    self.blad_dialogu = t.sejf_hasla_rozne.to_string();
+                    return Task::none();
+                }
+                if self.zmieniona && !self.tytul.trim().is_empty() {
+                    let _ = self.zapisz_biezaca();
+                }
+
+                let katalog = notatnik::katalog_notatek();
+                let sciezka_sejfu = vault::sciezka_sejfu();
+                let notatki = notatnik::wczytaj_wszystkie_notatki();
+                let kosz = trash::wczytaj_kosz_z_dysku(&katalog);
+                let zawartosc = ZawartoscSejfu {
+                    wersja: 1,
+                    notatki,
+                    kosz,
+                };
+
+                match vault::utworz_sejf(&sciezka_sejfu, &self.haslo_input, zawartosc)
+                    .and_then(|_| vault::otworz_sejf(&sciezka_sejfu, &self.haslo_input))
+                {
+                    Ok(otwarty) => {
+                        self.ustawienia.szyfrowanie_wlaczone = true;
+                        self.ustawienia.zapamietaj_klucz_w_peku = self.zapamietaj_haslo_input;
+                        if self.zapamietaj_haslo_input {
+                            let _ = vault::zapisz_haslo_w_peku(&sciezka_sejfu, &self.haslo_input);
+                        }
+                        let _ = self.ustawienia.zapisz();
+                        self.sejf = Some(otwarty);
+                        self.zmieniono_od_backupu = true;
+                        self.wyczysc_pola_hasel();
+                        self.odswiez_notatki();
+                        self.sprawdz_auto_backup();
+
+                        let ile_jawnych = vault::policz_jawne_pliki(&katalog);
+                        if ile_jawnych > 0 {
+                            self.dialog = OknoDialogowe::UsunJawnePoSzyfrowaniu(ile_jawnych);
+                        } else {
+                            self.dialog = OknoDialogowe::Ustawienia;
+                            self.komunikat = t.sejf_status_wlaczony.to_string();
+                        }
+                    }
+                    Err(e) => {
+                        self.blad_dialogu = format!("{}: {e}", t.blad_zapisu);
+                    }
+                }
+            }
+            Message::ZostawJawnePoSzyfrowaniu => {
+                self.dialog = OknoDialogowe::Ustawienia;
+                self.komunikat = t.sejf_status_wlaczony.to_string();
+            }
+            Message::UsunJawnePoSzyfrowaniu => {
+                match vault::usun_jawne_pliki(&notatnik::katalog_notatek()) {
+                    Ok(ile) => {
+                        self.komunikat = format!("{} {ile}", t.sejf_usunieto_jawne);
+                    }
+                    Err(e) => {
+                        self.komunikat = format!("{}: {e}", t.blad_usuwania);
+                    }
+                }
+                self.dialog = OknoDialogowe::Ustawienia;
+            }
+            Message::OtworzZmienHasloSejfu => {
+                self.wyczysc_pola_hasel();
+                self.dialog = OknoDialogowe::ZmienHasloSejfu;
+            }
+            Message::PotwierdzZmienHasloSejfu => {
+                let Some(sejf) = &mut self.sejf else {
+                    return Task::none();
+                };
+                if !sejf.weryfikuj_haslo(&self.haslo_input) {
+                    self.blad_dialogu = t.sejf_bledne_haslo.to_string();
+                    return Task::none();
+                }
+                if self.haslo_nowe_input.chars().count() < 4 {
+                    self.blad_dialogu = t.sejf_haslo_za_krotkie.to_string();
+                    return Task::none();
+                }
+                if self.haslo_nowe_input != self.haslo_powtorz_input {
+                    self.blad_dialogu = t.sejf_hasla_rozne.to_string();
+                    return Task::none();
+                }
+
+                match sejf.zmien_haslo(&self.haslo_nowe_input) {
+                    Ok(()) => {
+                        if self.ustawienia.zapamietaj_klucz_w_peku {
+                            let _ =
+                                vault::zapisz_haslo_w_peku(&sejf.sciezka, &self.haslo_nowe_input);
+                        }
+                        self.wyczysc_pola_hasel();
+                        self.komunikat = t.sejf_zmieniono_haslo.to_string();
+                        self.dialog = OknoDialogowe::Ustawienia;
+                    }
+                    Err(e) => {
+                        self.blad_dialogu = format!("{}: {e}", t.blad_zapisu);
+                    }
+                }
+            }
+            Message::UsunHasloZPeku => {
+                let sciezka = vault::sciezka_sejfu();
+                let _ = vault::usun_haslo_z_peku(&sciezka);
+                self.ustawienia.zapamietaj_klucz_w_peku = false;
+                self.zapamietaj_haslo_input = false;
+                let _ = self.ustawienia.zapisz();
+                self.komunikat = t.sejf_usunieto_pek.to_string();
+            }
+            Message::OtworzWylaczSzyfrowanie => {
+                self.wyczysc_pola_hasel();
+                self.dialog = OknoDialogowe::WylaczSzyfrowanie;
+            }
+            Message::PotwierdzWylaczSzyfrowanie => {
+                let Some(sejf) = &self.sejf else {
+                    return Task::none();
+                };
+                if !sejf.weryfikuj_haslo(&self.haslo_input) {
+                    self.blad_dialogu = t.sejf_bledne_haslo.to_string();
+                    return Task::none();
+                }
+                let katalog = notatnik::katalog_notatek();
+                let sciezka_sejfu = sejf.sciezka.clone();
+                if let Err(e) =
+                    vault::eksportuj_sejf_do_plikow(sejf, &katalog, self.ustawienia.format_zapisu)
+                {
+                    self.blad_dialogu = format!("{}: {e}", t.blad_zapisu);
+                    return Task::none();
+                }
+
+                let _ = std::fs::remove_file(&sciezka_sejfu);
+                let _ = vault::usun_haslo_z_peku(&sciezka_sejfu);
+                self.sejf = None;
+                self.ustawienia.szyfrowanie_wlaczone = false;
+                self.ustawienia.zapamietaj_klucz_w_peku = false;
+                self.zapamietaj_haslo_input = false;
+                let _ = self.ustawienia.zapisz();
+                self.zmieniono_od_backupu = true;
+                self.wyczysc_pola_hasel();
+                self.odswiez_notatki();
+                self.sprawdz_auto_backup();
+                self.komunikat = t.sejf_wylaczono.to_string();
+                self.dialog = OknoDialogowe::Ustawienia;
+            }
+            Message::PrzelaczKosz(wlaczony) => {
+                self.ustawienia.kosz_wlaczony = wlaczony;
+                let _ = self.ustawienia.zapisz();
+            }
+            Message::OtworzKosz => {
+                self.wpisy_kosza = self.wczytaj_wpisy_kosza();
+                self.dialog = OknoDialogowe::Kosz;
+            }
+            Message::PrzywrocZKosza(id) => {
+                let wynik: std::io::Result<String> = if let Some(sejf) = &mut self.sejf {
+                    sejf.przywroc_z_kosza(&id).map(|n| n.tytul)
+                } else {
+                    (|| {
+                        let katalog = notatnik::katalog_notatek();
+                        let wpisy = trash::wczytaj_kosz_z_dysku(&katalog);
+                        let Some(wpis) = wpisy.into_iter().find(|w| w.id == id) else {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "Brak wpisu",
+                            ));
+                        };
+                        let istniejace: Vec<String> =
+                            self.notatki.iter().map(|n| n.tytul.clone()).collect();
+                        let mut n = wpis.notatka;
+                        n.tytul = trash::unikalny_tytul_przywrocenia(&n.tytul, &istniejace);
+                        let fmt = n.format.unwrap_or(self.ustawienia.format_zapisu);
+                        n.zapisz_w_formacie(fmt)?;
+                        trash::usun_z_kosza_na_dysku(&katalog, &id)?;
+                        Ok(n.tytul)
+                    })()
+                };
+
+                match wynik {
+                    Ok(tytul) => {
+                        self.wpisy_kosza = self.wczytaj_wpisy_kosza();
+                        self.odswiez_notatki();
+                        self.zmieniono_od_backupu = true;
+                        self.komunikat = format!("{} „{tytul}”", t.kosz_przywrocono);
+                    }
+                    Err(e) => {
+                        self.komunikat = format!("{}: {e}", t.blad_zapisu);
+                    }
+                }
+            }
+            Message::OproznijKosz => {
+                let wynik = if let Some(sejf) = &mut self.sejf {
+                    sejf.oproznij_kosz()
+                } else {
+                    trash::oproznij_kosz_na_dysku(&notatnik::katalog_notatek())
+                };
+                match wynik {
+                    Ok(_) => {
+                        self.wpisy_kosza.clear();
+                        self.komunikat = t.kosz_oprozniono.to_string();
+                    }
+                    Err(e) => {
+                        self.komunikat = format!("{}: {e}", t.blad_usuwania);
+                    }
+                }
+            }
+            Message::PrzelaczAutoBackup(wlaczony) => {
+                self.ustawienia.auto_backup = wlaczony;
+                let _ = self.ustawienia.zapisz();
+                if wlaczony {
+                    self.sprawdz_auto_backup();
+                }
+            }
+            Message::ZmienionoInterwalBackupu(interwal) => {
+                self.ustawienia.interwal_backupu = interwal;
+                let _ = self.ustawienia.zapisz();
+            }
+            Message::ZmienionoMaxWersjiBackupu(ile) => {
+                self.ustawienia.max_wersji_backupu = ile.clamp(1, 50);
+                let _ = self.ustawienia.zapisz();
+            }
+            Message::WybierzFolderBackupu => {
+                let aktualny = backup::katalog_backupu(&self.ustawienia);
+                let mut okno_wyboru = rfd::FileDialog::new();
+                if aktualny.exists() {
+                    okno_wyboru = okno_wyboru.set_directory(&aktualny);
+                }
+                if let Some(sciezka) = okno_wyboru.pick_folder() {
+                    self.ustawienia.katalog_backupu = Some(sciezka.to_string_lossy().into_owned());
+                    let _ = self.ustawienia.zapisz();
+                }
+            }
+            Message::DomyslnyFolderBackupu => {
+                self.ustawienia.katalog_backupu = None;
+                let _ = self.ustawienia.zapisz();
+            }
+            Message::UtworzKopieTeraz => {
+                let kat_notatek = notatnik::katalog_notatek();
+                let kat_kopii = backup::katalog_backupu(&self.ustawienia);
+                match backup::utworz_kopie(
+                    &kat_notatek,
+                    &kat_kopii,
+                    self.ustawienia.max_wersji_backupu,
+                ) {
+                    Ok(info) => {
+                        self.ustawienia.ostatni_backup_ts = Some(Local::now().timestamp());
+                        self.zmieniono_od_backupu = false;
+                        let _ = self.ustawienia.zapisz();
+                        self.komunikat = format!("{} {}", t.backup_utworzono, info.nazwa);
+                    }
+                    Err(e) => {
+                        self.komunikat = format!("{}: {e}", t.backup_blad);
+                    }
+                }
+            }
+            Message::OtworzPrzywrocKopie => {
+                let kat_kopii = backup::katalog_backupu(&self.ustawienia);
+                self.kopie_do_przywrocenia = backup::lista_kopii(&kat_kopii);
+                self.dialog = OknoDialogowe::PrzywrocKopie;
+            }
+            Message::PrzywrocKopieWybrana(sciezka_kopii) => {
+                let kat_notatek = notatnik::katalog_notatek();
+                match backup::przywroc_kopie(&sciezka_kopii, &kat_notatek) {
+                    Ok(_) => {
+                        let jest_ntk = sciezka_kopii
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("ntk"));
+
+                        if jest_ntk {
+                            self.sejf = None;
+                            self.ustawienia.szyfrowanie_wlaczone = true;
+                            let _ = self.ustawienia.zapisz();
+                            let sciezka_sejfu = vault::sciezka_sejfu();
+                            if self.ustawienia.zapamietaj_klucz_w_peku
+                                && let Some(haslo) = vault::pobierz_haslo_z_peku(&sciezka_sejfu)
+                                && let Ok(otwarty) = vault::otworz_sejf(&sciezka_sejfu, &haslo)
+                            {
+                                self.sejf = Some(otwarty);
+                                self.zablokowany = false;
+                                self.odswiez_notatki();
+                                self.wyczysc_edytor();
+                                self.dialog = OknoDialogowe::Ustawienia;
+                            } else {
+                                self.zablokowany = true;
+                                self.notatki.clear();
+                                self.wyczysc_edytor();
+                                self.dialog = OknoDialogowe::Brak;
+                            }
+                        } else {
+                            self.odswiez_notatki();
+                            self.wyczysc_edytor();
+                            self.dialog = OknoDialogowe::Ustawienia;
+                        }
+                        self.komunikat = t.backup_przywrocono.to_string();
+                    }
+                    Err(e) => {
+                        self.komunikat = format!("{}: {e}", t.backup_blad);
+                    }
+                }
+            }
+            Message::EksportujHtml => {
+                if self.zablokowany || self.dialog_otwarty() {
+                    return Task::none();
+                }
+                let tytul = if self.tytul.trim().is_empty() {
+                    t.nowa_notatka.to_string()
+                } else {
+                    self.tytul.trim().to_string()
+                };
+                let nazwa_pliku = format!("{}.html", bezpieczna_nazwa_pliku(&tytul));
+                let tagi: Vec<String> = self
+                    .tagi
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let mut notatka = notatnik::Notatka::nowa(tytul, self.tresc.text(), tagi);
+                if !self.data_zapisu.is_empty() {
+                    notatka.data_zapisu = self.data_zapisu.clone();
+                }
+                if let Some(sciezka) = rfd::FileDialog::new()
+                    .add_filter("HTML", &["html"])
+                    .set_file_name(&nazwa_pliku)
+                    .save_file()
+                {
+                    match export::zapisz_eksport_html(&notatka, &sciezka) {
+                        Ok(()) => {
+                            let nazwa = sciezka
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("note.html");
+                            self.komunikat = format!("{} {nazwa}", t.eksport_zapisano);
+                        }
+                        Err(e) => {
+                            self.komunikat = format!("{}: {e}", t.eksport_blad);
+                        }
+                    }
+                }
             }
         }
         Task::none()
@@ -760,6 +1600,13 @@ impl NotatnikApp {
 
     fn view(&self) -> Element<'_, Message> {
         let t = self.teksty();
+        if self.zablokowany {
+            return container(center(self.view_ekran_blokady(t)))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
+
         let uklad = row![]
             .push(self.pokaz_liste.then(|| self.view_lewy_panel(t)))
             .push(self.view_prawy_panel(t))
@@ -791,6 +1638,36 @@ impl NotatnikApp {
             OknoDialogowe::PotwierdzKonwersje => modal(
                 glowny_widok,
                 self.view_dialog_konwersji(t),
+                Message::ZamknijDialog,
+            ),
+            OknoDialogowe::WlaczSzyfrowanie => modal(
+                glowny_widok,
+                self.view_dialog_wlacz_szyfrowanie(t),
+                Message::ZamknijDialog,
+            ),
+            OknoDialogowe::UsunJawnePoSzyfrowaniu(ile) => modal(
+                glowny_widok,
+                self.view_dialog_usun_jawne(t, *ile),
+                Message::ZostawJawnePoSzyfrowaniu,
+            ),
+            OknoDialogowe::ZmienHasloSejfu => modal(
+                glowny_widok,
+                self.view_dialog_zmien_haslo(t),
+                Message::ZamknijDialog,
+            ),
+            OknoDialogowe::WylaczSzyfrowanie => modal(
+                glowny_widok,
+                self.view_dialog_wylacz_szyfrowanie(t),
+                Message::ZamknijDialog,
+            ),
+            OknoDialogowe::Kosz => modal(
+                glowny_widok,
+                self.view_dialog_kosza(t),
+                Message::ZamknijDialog,
+            ),
+            OknoDialogowe::PrzywrocKopie => modal(
+                glowny_widok,
+                self.view_dialog_przywroc_kopie(t),
                 Message::ZamknijDialog,
             ),
         }
@@ -1082,6 +1959,38 @@ impl NotatnikApp {
                 text_editor(&self.tresc)
                     .placeholder(t.tresc_placeholder)
                     .on_action(Message::EdycjaTresci)
+                    .key_binding(|key_press| {
+                        if !matches!(key_press.status, text_editor::Status::Focused { .. }) {
+                            return text_editor::Binding::from_key_press(key_press);
+                        }
+                        use iced::keyboard::Key;
+                        use iced::keyboard::key::Named;
+                        match key_press.key.as_ref() {
+                            Key::Named(Named::Tab) => Some(text_editor::Binding::Custom(
+                                Message::SkrotEdytora(if key_press.modifiers.shift() {
+                                    AkcjaEdytora::Odwciecie
+                                } else {
+                                    AkcjaEdytora::Wciecie
+                                }),
+                            )),
+                            Key::Character(c) if key_press.modifiers.command() => {
+                                match c.to_ascii_lowercase().as_str() {
+                                    "i" if !key_press.modifiers.shift() => {
+                                        Some(text_editor::Binding::Custom(Message::SkrotEdytora(
+                                            AkcjaEdytora::Kursywa,
+                                        )))
+                                    }
+                                    "b" if key_press.modifiers.shift() => {
+                                        Some(text_editor::Binding::Custom(Message::SkrotEdytora(
+                                            AkcjaEdytora::Cytat,
+                                        )))
+                                    }
+                                    _ => text_editor::Binding::from_key_press(key_press),
+                                }
+                            }
+                            _ => text_editor::Binding::from_key_press(key_press),
+                        }
+                    })
                     .size(rozmiar)
                     .line_height(1.6_f32)
                     .padding([14, 0])
@@ -1119,22 +2028,41 @@ impl NotatnikApp {
                     .center_x(Length::Fill)
                     .into(),
                     ElementPodgladu::WierszMieszany(fragmenty) => {
-                        let elementy = fragmenty.iter().map(|frag| match frag {
-                            FragmentWierszaGui::Tekst(s) => Element::from(text(s).size(rozmiar)),
-                            FragmentWierszaGui::Svg {
-                                handle,
-                                szerokosc,
-                                wysokosc,
-                            } => Element::from(
-                                svg(handle.clone())
-                                    .width(Length::Fixed(*szerokosc))
-                                    .height(Length::Fixed(*wysokosc))
-                                    .style(|theme: &Theme, _| svg::Style {
-                                        color: Some(theme.palette().text),
-                                    }),
-                            ),
-                        });
-                        row(elementy).spacing(4).align_y(Center).wrap().into()
+                        buduj_wiersz_mieszany(fragmenty, rozmiar)
+                    }
+                    ElementPodgladu::Zadanie {
+                        indeks_linii,
+                        wciecie,
+                        zaznaczone,
+                        tresc,
+                    } => {
+                        let tresc_el: Element<'_, Message> = match tresc {
+                            TrescZadania::Markdown(items) => markdown::view(items, ustawienia_md)
+                                .map(Message::KliknietoLinkMarkdown),
+                            TrescZadania::Mieszana(fragmenty) => {
+                                buduj_wiersz_mieszany(fragmenty, rozmiar)
+                            }
+                        };
+                        let indeks = *indeks_linii;
+                        container(
+                            row![
+                                container(
+                                    checkbox(*zaznaczone)
+                                        .size(rozmiar)
+                                        .on_toggle(move |_| Message::PrzelaczZadanie(indeks)),
+                                )
+                                .center_y(
+                                    text::LineHeight::default().to_absolute(iced::Pixels(rozmiar)),
+                                ),
+                                tresc_el,
+                            ]
+                            .spacing(10),
+                        )
+                        .padding(Padding {
+                            left: (*wciecie as f32) * 8.0,
+                            ..Padding::ZERO
+                        })
+                        .into()
                     }
                 });
 
@@ -1247,6 +2175,13 @@ impl NotatnikApp {
     }
 
     fn view_dialog_niezapisanych(&self, t: &'static Teksty) -> Element<'_, Message> {
+        let etykieta_zapisz = matches!(
+            self.dialog,
+            OknoDialogowe::NiezapisaneZmiany(Akcja::ZamknijOkno(_))
+        )
+        .then_some(t.zapisz_i_zamknij)
+        .unwrap_or(t.zapisz_i_kontynuuj);
+
         container(
             column![
                 text(t.dialog_niezapisane_tytul).size(20).font(POGRUBIONY),
@@ -1261,7 +2196,7 @@ impl NotatnikApp {
                         .style(styl_usun)
                         .padding([8, 14])
                         .on_press(Message::OdrzucZmiany),
-                    button(text(t.zapisz_i_kontynuuj).size(13))
+                    button(text(etykieta_zapisz).size(13))
                         .style(styl_glowny)
                         .padding([8, 16])
                         .on_press(Message::ZapiszIKontynuuj),
@@ -1392,6 +2327,143 @@ impl NotatnikApp {
         .vertical_spacing(6);
 
         let aktywna_sciezka = notatnik::katalog_notatek().display().to_string();
+        let sciezka_backupu = backup::katalog_backupu(&self.ustawienia)
+            .display()
+            .to_string();
+        let opcje_interwalu = row(InterwalBackupu::ALL.iter().map(|&interwal| {
+            let aktywny = self.ustawienia.interwal_backupu == interwal;
+            button(text(interwal.etykieta(t)).size(12))
+                .padding([6, 10])
+                .style(styl_chip(aktywny))
+                .on_press(Message::ZmienionoInterwalBackupu(interwal))
+                .into()
+        }))
+        .spacing(6)
+        .wrap()
+        .vertical_spacing(6);
+
+        let sekcja_szyfrowania: Element<'_, Message> = if self.sejf.is_some() {
+            column![
+                text(t.sejf_naglowek).size(14).font(POGRUBIONY),
+                text(t.sejf_status_wlaczony).size(12).style(text::primary),
+                row![
+                    button(text(t.sejf_zablokuj).size(12))
+                        .style(styl_duch)
+                        .padding([6, 10])
+                        .on_press(Message::ZablokujSejf),
+                    button(text(t.sejf_zmien_haslo).size(12))
+                        .style(styl_duch)
+                        .padding([6, 10])
+                        .on_press(Message::OtworzZmienHasloSejfu),
+                    button(text(t.sejf_wylacz).size(12))
+                        .style(styl_usun)
+                        .padding([6, 10])
+                        .on_press(Message::OtworzWylaczSzyfrowanie),
+                ]
+                .spacing(6)
+                .wrap()
+                .vertical_spacing(6),
+            ]
+            .push(self.ustawienia.zapamietaj_klucz_w_peku.then(|| {
+                button(text(t.sejf_usun_z_peku).size(12))
+                    .style(styl_duch)
+                    .padding([5, 10])
+                    .on_press(Message::UsunHasloZPeku)
+            }))
+            .spacing(8)
+            .into()
+        } else {
+            column![
+                text(t.sejf_naglowek).size(14).font(POGRUBIONY),
+                text(t.sejf_status_wylaczony).size(12).style(przygaszony),
+                button(text(t.sejf_wlacz).size(13))
+                    .style(styl_glowny)
+                    .padding([7, 14])
+                    .on_press(Message::OtworzWlaczSzyfrowanie),
+            ]
+            .spacing(8)
+            .into()
+        };
+
+        let sekcja_kosza = column![
+            text(t.kosz_naglowek).size(14).font(POGRUBIONY),
+            toggler(self.ustawienia.kosz_wlaczony)
+                .label(t.kosz_wlacz_etykieta)
+                .on_toggle(Message::PrzelaczKosz)
+                .text_size(13)
+                .spacing(10),
+            text(t.kosz_ostrzezenie)
+                .size(12)
+                .style(|theme: &Theme| text::Style {
+                    color: Some(theme.extended_palette().warning.base.color),
+                }),
+            button(text(t.kosz_otworz).size(12))
+                .style(styl_duch)
+                .padding([6, 12])
+                .on_press(Message::OtworzKosz),
+        ]
+        .spacing(6);
+
+        let sekcja_backupu = column![
+            text(t.backup_naglowek).size(14).font(POGRUBIONY),
+            toggler(self.ustawienia.auto_backup)
+                .label(t.auto_backup_etykieta)
+                .on_toggle(Message::PrzelaczAutoBackup)
+                .text_size(13)
+                .spacing(10),
+            text(t.interwal_backupu_etykieta).size(13),
+            opcje_interwalu,
+            text(format!(
+                "{}: {}",
+                t.max_wersji_etykieta, self.ustawienia.max_wersji_backupu
+            ))
+            .size(13),
+            slider(
+                1..=50,
+                self.ustawienia.max_wersji_backupu,
+                Message::ZmienionoMaxWersjiBackupu,
+            ),
+            text(format!("{} {sciezka_backupu}", t.folder_backupu_etykieta))
+                .size(12)
+                .style(przygaszony),
+            row![
+                button(text(t.wybierz_folder).size(12))
+                    .style(styl_duch)
+                    .padding([6, 10])
+                    .on_press(Message::WybierzFolderBackupu),
+                button(text(t.folder_domyslny).size(12))
+                    .style(styl_duch)
+                    .padding([6, 10])
+                    .on_press_maybe(
+                        self.ustawienia
+                            .katalog_backupu
+                            .as_ref()
+                            .map(|_| Message::DomyslnyFolderBackupu),
+                    ),
+                space().width(Length::Fill),
+                button(text(t.utworz_kopie_teraz).size(12))
+                    .style(styl_duch)
+                    .padding([6, 10])
+                    .on_press(Message::UtworzKopieTeraz),
+                button(text(t.przywroc_z_kopii).size(12))
+                    .style(styl_duch)
+                    .padding([6, 10])
+                    .on_press(Message::OtworzPrzywrocKopie),
+            ]
+            .spacing(6)
+            .wrap()
+            .vertical_spacing(6),
+        ]
+        .spacing(6);
+
+        let sekcja_eksportu = column![
+            text(t.eksport_naglowek).size(14).font(POGRUBIONY),
+            button(text(t.eksportuj_html).size(12))
+                .style(styl_duch)
+                .padding([6, 12])
+                .on_press(Message::EksportujHtml),
+        ]
+        .spacing(6);
 
         let tresc_ustawien = column![
             column![
@@ -1444,7 +2516,11 @@ impl NotatnikApp {
                     button(text(t.konwertuj_istniejace).size(13))
                         .style(styl_duch)
                         .padding([8, 12])
-                        .on_press(Message::OtworzPotwierdzenieKonwersji),
+                        .on_press_maybe(
+                            self.sejf
+                                .is_none()
+                                .then_some(Message::OtworzPotwierdzenieKonwersji),
+                        ),
                 ]
                 .spacing(8)
                 .align_y(Center),
@@ -1485,6 +2561,14 @@ impl NotatnikApp {
             ]
             .spacing(6),
         )
+        .push(rule::horizontal(1))
+        .push(sekcja_szyfrowania)
+        .push(rule::horizontal(1))
+        .push(sekcja_kosza)
+        .push(rule::horizontal(1))
+        .push(sekcja_backupu)
+        .push(rule::horizontal(1))
+        .push(sekcja_eksportu)
         .spacing(14)
         .padding([0, 4]);
 
@@ -1531,6 +2615,390 @@ impl NotatnikApp {
         .style(styl_karty)
         .into()
     }
+
+    fn view_ekran_blokady(&self, t: &'static Teksty) -> Element<'_, Message> {
+        let blad = (!self.blad_dialogu.is_empty()).then(|| {
+            text(&self.blad_dialogu)
+                .size(13)
+                .style(|theme: &Theme| text::Style {
+                    color: Some(theme.extended_palette().danger.base.color),
+                })
+        });
+
+        container(
+            column![
+                text(t.sejf_ekran_blokady_tytul).size(22).font(POGRUBIONY),
+                text(t.sejf_ekran_blokady_opis).size(14).style(przygaszony),
+                text_input(t.sejf_haslo_placeholder, &self.haslo_input)
+                    .secure(true)
+                    .on_input(Message::ZmienionoHaslo)
+                    .on_submit(Message::OdblokujSejf)
+                    .padding(10)
+                    .style(styl_pola_szukania),
+                toggler(self.zapamietaj_haslo_input)
+                    .label(t.sejf_zapamietaj_pek)
+                    .on_toggle(Message::PrzelaczZapamietajHaslo)
+                    .text_size(13)
+                    .spacing(10),
+            ]
+            .push(blad)
+            .push(
+                row![
+                    space().width(Length::Fill),
+                    button(text(t.sejf_odblokuj).size(14))
+                        .style(styl_glowny)
+                        .padding([9, 20])
+                        .on_press(Message::OdblokujSejf),
+                ]
+                .align_y(Center),
+            )
+            .spacing(14),
+        )
+        .padding(28)
+        .width(Length::Fixed(430.0))
+        .style(styl_karty)
+        .into()
+    }
+
+    fn view_dialog_wlacz_szyfrowanie(&self, t: &'static Teksty) -> Element<'_, Message> {
+        let blad = (!self.blad_dialogu.is_empty()).then(|| {
+            text(&self.blad_dialogu)
+                .size(13)
+                .style(|theme: &Theme| text::Style {
+                    color: Some(theme.extended_palette().danger.base.color),
+                })
+        });
+
+        container(
+            column![
+                text(t.sejf_wlacz_tytul).size(20).font(POGRUBIONY),
+                text(t.sejf_wlacz_opis).size(13).style(przygaszony),
+                text_input(t.sejf_nowe_haslo_placeholder, &self.haslo_input)
+                    .secure(true)
+                    .on_input(Message::ZmienionoHaslo)
+                    .padding(8)
+                    .style(styl_pola_szukania),
+                text_input(t.sejf_powtorz_haslo_placeholder, &self.haslo_powtorz_input)
+                    .secure(true)
+                    .on_input(Message::ZmienionoPowtorzHaslo)
+                    .on_submit(Message::PotwierdzWlaczSzyfrowanie)
+                    .padding(8)
+                    .style(styl_pola_szukania),
+                toggler(self.zapamietaj_haslo_input)
+                    .label(t.sejf_zapamietaj_pek)
+                    .on_toggle(Message::PrzelaczZapamietajHaslo)
+                    .text_size(13)
+                    .spacing(10),
+            ]
+            .push(blad)
+            .push(
+                row![
+                    space().width(Length::Fill),
+                    button(text(t.anuluj).size(13))
+                        .style(styl_duch)
+                        .padding([8, 14])
+                        .on_press(Message::OtworzUstawienia),
+                    button(text(t.sejf_wlacz).size(13))
+                        .style(styl_glowny)
+                        .padding([8, 16])
+                        .on_press(Message::PotwierdzWlaczSzyfrowanie),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .spacing(14),
+        )
+        .padding(26)
+        .width(Length::Fixed(460.0))
+        .style(styl_karty)
+        .into()
+    }
+
+    fn view_dialog_usun_jawne(&self, t: &'static Teksty, ile: usize) -> Element<'_, Message> {
+        container(
+            column![
+                text(t.sejf_usun_jawne_tytul).size(20).font(POGRUBIONY),
+                text(format!("{}{ile}", t.sejf_usun_jawne_przed))
+                    .size(14)
+                    .style(przygaszony),
+                row![
+                    space().width(Length::Fill),
+                    button(text(t.sejf_zostaw_jawne).size(13))
+                        .style(styl_duch)
+                        .padding([8, 14])
+                        .on_press(Message::ZostawJawnePoSzyfrowaniu),
+                    button(text(t.sejf_usun_jawne_przycisk).size(13))
+                        .style(styl_usun_pelny)
+                        .padding([8, 16])
+                        .on_press(Message::UsunJawnePoSzyfrowaniu),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            ]
+            .spacing(16),
+        )
+        .padding(26)
+        .width(Length::Fixed(470.0))
+        .style(styl_karty)
+        .into()
+    }
+
+    fn view_dialog_zmien_haslo(&self, t: &'static Teksty) -> Element<'_, Message> {
+        let blad = (!self.blad_dialogu.is_empty()).then(|| {
+            text(&self.blad_dialogu)
+                .size(13)
+                .style(|theme: &Theme| text::Style {
+                    color: Some(theme.extended_palette().danger.base.color),
+                })
+        });
+
+        container(
+            column![
+                text(t.sejf_zmien_haslo).size(20).font(POGRUBIONY),
+                text_input(t.sejf_obecne_haslo_placeholder, &self.haslo_input)
+                    .secure(true)
+                    .on_input(Message::ZmienionoHaslo)
+                    .padding(8)
+                    .style(styl_pola_szukania),
+                text_input(t.sejf_nowe_haslo_placeholder, &self.haslo_nowe_input)
+                    .secure(true)
+                    .on_input(Message::ZmienionoNoweHaslo)
+                    .padding(8)
+                    .style(styl_pola_szukania),
+                text_input(t.sejf_powtorz_haslo_placeholder, &self.haslo_powtorz_input)
+                    .secure(true)
+                    .on_input(Message::ZmienionoPowtorzHaslo)
+                    .on_submit(Message::PotwierdzZmienHasloSejfu)
+                    .padding(8)
+                    .style(styl_pola_szukania),
+            ]
+            .push(blad)
+            .push(
+                row![
+                    space().width(Length::Fill),
+                    button(text(t.anuluj).size(13))
+                        .style(styl_duch)
+                        .padding([8, 14])
+                        .on_press(Message::OtworzUstawienia),
+                    button(text(t.zapisz).size(13))
+                        .style(styl_glowny)
+                        .padding([8, 16])
+                        .on_press(Message::PotwierdzZmienHasloSejfu),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .spacing(14),
+        )
+        .padding(26)
+        .width(Length::Fixed(440.0))
+        .style(styl_karty)
+        .into()
+    }
+
+    fn view_dialog_wylacz_szyfrowanie(&self, t: &'static Teksty) -> Element<'_, Message> {
+        let blad = (!self.blad_dialogu.is_empty()).then(|| {
+            text(&self.blad_dialogu)
+                .size(13)
+                .style(|theme: &Theme| text::Style {
+                    color: Some(theme.extended_palette().danger.base.color),
+                })
+        });
+
+        container(
+            column![
+                text(t.sejf_wylacz_tytul).size(20).font(POGRUBIONY),
+                text(t.sejf_wylacz_opis).size(13).style(przygaszony),
+                text_input(t.sejf_haslo_placeholder, &self.haslo_input)
+                    .secure(true)
+                    .on_input(Message::ZmienionoHaslo)
+                    .on_submit(Message::PotwierdzWylaczSzyfrowanie)
+                    .padding(8)
+                    .style(styl_pola_szukania),
+            ]
+            .push(blad)
+            .push(
+                row![
+                    space().width(Length::Fill),
+                    button(text(t.anuluj).size(13))
+                        .style(styl_duch)
+                        .padding([8, 14])
+                        .on_press(Message::OtworzUstawienia),
+                    button(text(t.sejf_wylacz).size(13))
+                        .style(styl_usun_pelny)
+                        .padding([8, 16])
+                        .on_press(Message::PotwierdzWylaczSzyfrowanie),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            )
+            .spacing(14),
+        )
+        .padding(26)
+        .width(Length::Fixed(450.0))
+        .style(styl_karty)
+        .into()
+    }
+
+    fn view_dialog_kosza(&self, t: &'static Teksty) -> Element<'_, Message> {
+        let lista_el: Element<'_, Message> = if self.wpisy_kosza.is_empty() {
+            text(t.kosz_pusty).size(14).style(przygaszony).into()
+        } else {
+            let mut kol = Column::new().spacing(8);
+            for wpis in &self.wpisy_kosza {
+                kol = kol.push(
+                    row![
+                        column![
+                            text(&wpis.notatka.tytul).size(14).font(POGRUBIONY),
+                            text(format!("{} {}", t.kosz_usunieta_dnia, wpis.usunieta_data))
+                                .size(11)
+                                .style(przygaszony),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text(t.kosz_przywroc).size(12))
+                            .style(styl_glowny)
+                            .padding([6, 12])
+                            .on_press(Message::PrzywrocZKosza(wpis.id.clone())),
+                    ]
+                    .spacing(10)
+                    .align_y(Center),
+                );
+            }
+            container(scrollable(kol).width(Length::Fill))
+                .max_height(320.0)
+                .into()
+        };
+
+        container(
+            column![
+                text(t.kosz_tytul).size(20).font(POGRUBIONY),
+                text(t.kosz_ostrzezenie)
+                    .size(12)
+                    .style(|theme: &Theme| text::Style {
+                        color: Some(theme.extended_palette().warning.base.color),
+                    }),
+                lista_el,
+                row![
+                    button(text(t.kosz_oproznij).size(13))
+                        .style(styl_usun)
+                        .padding([8, 14])
+                        .on_press_maybe(
+                            (!self.wpisy_kosza.is_empty()).then_some(Message::OproznijKosz)
+                        ),
+                    space().width(Length::Fill),
+                    button(text(t.gotowe).size(13))
+                        .style(styl_duch)
+                        .padding([8, 16])
+                        .on_press(Message::OtworzUstawienia),
+                ]
+                .align_y(Center),
+            ]
+            .spacing(14),
+        )
+        .padding(24)
+        .width(Length::Fixed(520.0))
+        .style(styl_karty)
+        .into()
+    }
+
+    fn view_dialog_przywroc_kopie(&self, t: &'static Teksty) -> Element<'_, Message> {
+        let lista_el: Element<'_, Message> = if self.kopie_do_przywrocenia.is_empty() {
+            text(t.backup_brak).size(14).style(przygaszony).into()
+        } else {
+            let mut kol = Column::new().spacing(8);
+            for kopia in &self.kopie_do_przywrocenia {
+                let typ = if kopia.zaszyfrowana {
+                    t.backup_typ_sejf
+                } else {
+                    t.backup_typ_zip
+                };
+                let rozmiar_kb = kopia.rozmiar_bajtow.div_ceil(1024).max(1);
+                kol = kol.push(
+                    row![
+                        column![
+                            text(&kopia.nazwa).size(13).font(POGRUBIONY),
+                            text(format!("{typ} · {} · {rozmiar_kb} KB", kopia.data_etykieta))
+                                .size(11)
+                                .style(przygaszony),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text(t.kosz_przywroc).size(12))
+                            .style(styl_glowny)
+                            .padding([6, 12])
+                            .on_press(Message::PrzywrocKopieWybrana(kopia.sciezka.clone())),
+                    ]
+                    .spacing(10)
+                    .align_y(Center),
+                );
+            }
+            container(scrollable(kol).width(Length::Fill))
+                .max_height(320.0)
+                .into()
+        };
+
+        container(
+            column![
+                text(t.backup_lista_tytul).size(20).font(POGRUBIONY),
+                lista_el,
+                row![
+                    space().width(Length::Fill),
+                    button(text(t.anuluj).size(13))
+                        .style(styl_duch)
+                        .padding([8, 16])
+                        .on_press(Message::OtworzUstawienia),
+                ]
+                .align_y(Center),
+            ]
+            .spacing(14),
+        )
+        .padding(24)
+        .width(Length::Fixed(520.0))
+        .style(styl_karty)
+        .into()
+    }
+}
+
+fn bezpieczna_nazwa_pliku(nazwa: &str) -> String {
+    let oczyszczona: String = nazwa
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let przycieta = oczyszczona.trim().trim_matches('.');
+    if przycieta.is_empty() {
+        "notatka".to_string()
+    } else {
+        przycieta.to_string()
+    }
+}
+
+fn buduj_wiersz_mieszany<'a>(
+    fragmenty: &'a [FragmentWierszaGui],
+    rozmiar: f32,
+) -> Element<'a, Message> {
+    let elementy = fragmenty.iter().map(|frag| match frag {
+        FragmentWierszaGui::Tekst(s) => Element::from(text(s).size(rozmiar)),
+        FragmentWierszaGui::Svg {
+            handle,
+            szerokosc,
+            wysokosc,
+        } => Element::from(
+            svg(handle.clone())
+                .width(Length::Fixed(*szerokosc))
+                .height(Length::Fixed(*wysokosc))
+                .style(|theme: &Theme, _| svg::Style {
+                    color: Some(theme.palette().text),
+                }),
+        ),
+    });
+    row(elementy).spacing(4).align_y(Center).wrap().into()
 }
 
 fn skrot_klawiszowy(klawisz: &keyboard::Key, modyfikatory: keyboard::Modifiers) -> Option<Message> {
@@ -1541,7 +3009,8 @@ fn skrot_klawiszowy(klawisz: &keyboard::Key, modyfikatory: keyboard::Modifiers) 
         Key::Character(c) if modyfikatory.command() => match c.to_ascii_lowercase().as_str() {
             "s" => Some(Message::Zapisz),
             "n" => Some(Message::NowaNotatka),
-            "b" => Some(Message::PrzelaczListe),
+            "b" if !modyfikatory.shift() => Some(Message::PrzelaczListe),
+            "e" if !modyfikatory.shift() => Some(Message::EksportujHtml),
             "f" => Some(Message::FokusujSzukanie),
             "p" => Some(Message::PrzelaczTrybWidoku),
             "," => Some(Message::OtworzUstawienia),

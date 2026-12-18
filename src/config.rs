@@ -9,6 +9,14 @@ fn domyslny_motyw() -> String {
     MOTYW_WLASNY.to_string()
 }
 
+fn domyslne_pokaz_liste() -> bool {
+    true
+}
+
+fn domyslne_max_wersji_backupu() -> u16 {
+    10
+}
+
 fn domyslny_rozmiar_czcionki() -> u8 {
     16
 }
@@ -143,6 +151,77 @@ impl fmt::Display for TrybMatematyki {
     }
 }
 
+/// Tryb pracy prawego panelu edytora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TrybWidoku {
+    #[default]
+    Edycja,
+    Podzielony,
+    Podglad,
+}
+
+impl TrybWidoku {
+    /// Przełącza na kolejny tryb w cyklu: Edycja -> Podzielony -> Podgląd.
+    pub fn nastepny(self) -> Self {
+        match self {
+            Self::Edycja => Self::Podzielony,
+            Self::Podzielony => Self::Podglad,
+            Self::Podglad => Self::Edycja,
+        }
+    }
+}
+
+/// Częstotliwość automatycznego tworzenia kopii zapasowych.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum InterwalBackupu {
+    Co15Min,
+    CoGodzine,
+    #[default]
+    Codziennie,
+    CoTydzien,
+}
+
+impl InterwalBackupu {
+    /// Wszystkie obsługiwane interwały w kolejności prezentacji.
+    pub const ALL: &'static [Self] = &[
+        Self::Co15Min,
+        Self::CoGodzine,
+        Self::Codziennie,
+        Self::CoTydzien,
+    ];
+
+    /// Zwraca liczbę sekund między kolejnymi kopiami zapasowymi.
+    pub fn sekundy(self) -> i64 {
+        match self {
+            Self::Co15Min => 900,
+            Self::CoGodzine => 3_600,
+            Self::Codziennie => 86_400,
+            Self::CoTydzien => 604_800,
+        }
+    }
+
+    /// Zwraca przetłumaczoną etykietę interwału.
+    pub fn etykieta(self, t: &crate::i18n::Teksty) -> &'static str {
+        match self {
+            Self::Co15Min => t.interwal_15m,
+            Self::CoGodzine => t.interwal_1h,
+            Self::Codziennie => t.interwal_dziennie,
+            Self::CoTydzien => t.interwal_tydzien,
+        }
+    }
+}
+
+impl fmt::Display for InterwalBackupu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Co15Min => f.write_str("Co 15 min"),
+            Self::CoGodzine => f.write_str("Co godzinę"),
+            Self::Codziennie => f.write_str("Codziennie"),
+            Self::CoTydzien => f.write_str("Co tydzień"),
+        }
+    }
+}
+
 /// Trwałe ustawienia aplikacji zapisywane w folderze konfiguracji systemu.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ustawienia {
@@ -168,6 +247,28 @@ pub struct Ustawienia {
     pub auto_zapis: bool,
     #[serde(default)]
     pub wlasny_katalog_notatek: Option<String>,
+    #[serde(default)]
+    pub ostatnia_notatka: Option<String>,
+    #[serde(default = "domyslne_pokaz_liste")]
+    pub pokaz_liste: bool,
+    #[serde(default)]
+    pub tryb_widoku: Option<TrybWidoku>,
+    #[serde(default)]
+    pub szyfrowanie_wlaczone: bool,
+    #[serde(default)]
+    pub zapamietaj_klucz_w_peku: bool,
+    #[serde(default)]
+    pub kosz_wlaczony: bool,
+    #[serde(default)]
+    pub auto_backup: bool,
+    #[serde(default)]
+    pub interwal_backupu: InterwalBackupu,
+    #[serde(default = "domyslne_max_wersji_backupu")]
+    pub max_wersji_backupu: u16,
+    #[serde(default)]
+    pub katalog_backupu: Option<String>,
+    #[serde(default)]
+    pub ostatni_backup_ts: Option<i64>,
 }
 
 impl Default for Ustawienia {
@@ -184,6 +285,17 @@ impl Default for Ustawienia {
             tryb_matematyki: TrybMatematyki::default(),
             auto_zapis: false,
             wlasny_katalog_notatek: None,
+            ostatnia_notatka: None,
+            pokaz_liste: domyslne_pokaz_liste(),
+            tryb_widoku: None,
+            szyfrowanie_wlaczone: false,
+            zapamietaj_klucz_w_peku: false,
+            kosz_wlaczony: false,
+            auto_backup: false,
+            interwal_backupu: InterwalBackupu::default(),
+            max_wersji_backupu: domyslne_max_wersji_backupu(),
+            katalog_backupu: None,
+            ostatni_backup_ts: None,
         }
     }
 }
@@ -237,6 +349,17 @@ mod tests {
         assert_eq!(wczytane.tryb_matematyki, TrybMatematyki::Unicode);
         assert!(!wczytane.auto_zapis);
         assert_eq!(wczytane.wlasny_katalog_notatek, None);
+        assert_eq!(wczytane.ostatnia_notatka, None);
+        assert!(wczytane.pokaz_liste);
+        assert_eq!(wczytane.tryb_widoku, None);
+        assert!(!wczytane.szyfrowanie_wlaczone);
+        assert!(!wczytane.zapamietaj_klucz_w_peku);
+        assert!(!wczytane.kosz_wlaczony);
+        assert!(!wczytane.auto_backup);
+        assert_eq!(wczytane.interwal_backupu, InterwalBackupu::Codziennie);
+        assert_eq!(wczytane.max_wersji_backupu, 10);
+        assert_eq!(wczytane.katalog_backupu, None);
+        assert_eq!(wczytane.ostatni_backup_ts, None);
     }
 
     #[test]
@@ -259,11 +382,37 @@ mod tests {
             tryb_matematyki: TrybMatematyki::GraficznySvg,
             auto_zapis: true,
             wlasny_katalog_notatek: Some("/tmp/moje-notatki".to_string()),
+            ostatnia_notatka: Some("Zakupy".to_string()),
+            pokaz_liste: false,
+            tryb_widoku: Some(TrybWidoku::Podzielony),
+            szyfrowanie_wlaczone: true,
+            zapamietaj_klucz_w_peku: true,
+            kosz_wlaczony: true,
+            auto_backup: true,
+            interwal_backupu: InterwalBackupu::CoGodzine,
+            max_wersji_backupu: 25,
+            katalog_backupu: Some("/tmp/kopie".to_string()),
+            ostatni_backup_ts: Some(1_766_000_000),
         };
 
         let json = serde_json::to_string_pretty(&ustawienia).unwrap();
         let odtworzone: Ustawienia = serde_json::from_str(&json).unwrap();
         assert_eq!(ustawienia, odtworzone);
+    }
+
+    #[test]
+    fn test_interwal_backupu_sekundy() {
+        assert_eq!(InterwalBackupu::Co15Min.sekundy(), 900);
+        assert_eq!(InterwalBackupu::CoGodzine.sekundy(), 3_600);
+        assert_eq!(InterwalBackupu::Codziennie.sekundy(), 86_400);
+        assert_eq!(InterwalBackupu::CoTydzien.sekundy(), 604_800);
+    }
+
+    #[test]
+    fn test_tryb_widoku_nastepny() {
+        assert_eq!(TrybWidoku::Edycja.nastepny(), TrybWidoku::Podzielony);
+        assert_eq!(TrybWidoku::Podzielony.nastepny(), TrybWidoku::Podglad);
+        assert_eq!(TrybWidoku::Podglad.nastepny(), TrybWidoku::Edycja);
     }
 
     #[test]

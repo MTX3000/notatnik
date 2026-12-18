@@ -4,10 +4,15 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+pub mod backup;
 pub mod config;
+pub mod export;
 pub mod i18n;
+pub mod markdown_ext;
 pub mod math;
 pub mod storage;
+pub mod trash;
+pub mod vault;
 
 /// Nazwa folderu aplikacji w katalogach systemowych.
 const NAZWA_APLIKACJI: &str = "notatnik";
@@ -87,7 +92,7 @@ pub fn sciezka_ustawien() -> PathBuf {
 
 /// Sprawdza, czy tytuł nadaje się na nazwę pliku (bez separatorów ścieżek
 /// i znaków zabronionych w Windows), żeby nie wyjść poza folder notatek.
-fn waliduj_tytul(nazwa: &str) -> io::Result<()> {
+pub fn waliduj_tytul(nazwa: &str) -> io::Result<()> {
     const ZABRONIONE: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
     let niepoprawny = |powod: &str| io::Error::new(io::ErrorKind::InvalidInput, powod.to_string());
 
