@@ -1,25 +1,35 @@
+# Maintainer: MTX3000 <tkaczm3@gmail.com>
 pkgname=notatnik
 pkgver=0.5.0
 pkgrel=1
-pkgdesc="Minimalistyczny notatnik w Ruście (GUI iced + CLI)"
+pkgdesc="Minimalist offline notepad in Rust (iced GUI + CLI) with Markdown, LaTeX & encrypted vault"
 arch=('x86_64')
 url="https://github.com/MTX3000/notatnik"
 license=('MIT')
 depends=('gcc-libs' 'glibc' 'libxkbcommon')
 optdepends=(
-    'vulkan-icd-loader: akceleracja GPU przez Vulkan'
-    'wayland: obsługa sesji Wayland'
-    'libx11: obsługa sesji X11'
+    'vulkan-icd-loader: hardware GPU acceleration via Vulkan'
+    'wayland: Wayland session support'
+    'libx11: X11 session support'
+    'org.freedesktop.secrets: system keyring integration for encrypted vault'
 )
 makedepends=('cargo')
+provides=('notatnik')
+conflicts=('notatnik-bin')
 options=('!debug' '!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('de75510e8cfe3984d396596e272150b2bd1d4c59b9a8015a8445eaf41e70a75e')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
 
 build() {
     cd "$pkgname-$pkgver"
     export RUSTUP_TOOLCHAIN=stable
-    cargo build --release --locked --bins
+    cargo build --frozen --release --bins
 }
 
 package() {

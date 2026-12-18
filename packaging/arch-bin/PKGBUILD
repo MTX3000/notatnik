@@ -1,0 +1,31 @@
+# Maintainer: MTX3000 <tkaczm3@gmail.com>
+pkgname=notatnik-bin
+pkgver=0.5.0
+pkgrel=1
+pkgdesc="Minimalist offline notepad in Rust (iced GUI + CLI) with Markdown, LaTeX & encrypted vault (prebuilt binary)"
+arch=('x86_64')
+url="https://github.com/MTX3000/notatnik"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'libxkbcommon')
+optdepends=(
+    'vulkan-icd-loader: hardware GPU acceleration via Vulkan'
+    'wayland: Wayland session support'
+    'libx11: X11 session support'
+    'org.freedesktop.secrets: system keyring integration for encrypted vault'
+)
+provides=('notatnik')
+conflicts=('notatnik')
+options=('!debug' '!strip')
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/notatnik-$pkgver-linux-x86_64.tar.gz")
+sha256sums=('4cc505240b46890ac56bd247c5caec7cf839654d73c8df610571c66aee56b12a')
+
+package() {
+    cd "notatnik-$pkgver-linux-x86_64"
+    install -Dm755 notatnik "$pkgdir/usr/bin/notatnik"
+    install -Dm755 notatnik-gui "$pkgdir/usr/bin/notatnik-gui"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 notatnik.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/notatnik.png"
+    install -dm755 "$pkgdir/usr/share/applications"
+    sed 's|@BIN@|/usr/bin|g' notatnik.desktop > "$pkgdir/usr/share/applications/notatnik.desktop"
+    chmod 644 "$pkgdir/usr/share/applications/notatnik.desktop"
+}
