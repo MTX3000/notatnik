@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Notatnik
+GenericName=Notatnik
+Comment=Minimalistyczny notatnik z tagami
+Exec=@BIN@/notatnik-gui
+Icon=notatnik
+Terminal=false
+Categories=Utility;TextEditor;
+Keywords=notatki;notes;tagi;
+StartupWMClass=notatnik

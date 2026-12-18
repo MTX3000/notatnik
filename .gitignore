@@ -1,0 +1,7 @@
+/target
+/dist
+
+# Dane lokalne z wersji deweloperskich (aplikacja zapisuje teraz w folderach systemowych)
+/notatki/
+/ustawienia.json
+.idea/
